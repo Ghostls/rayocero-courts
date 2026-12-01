@@ -1,0 +1,30 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: dark; }
+html, body, #root { min-height: 100%; }
+body { @apply bg-ink text-paper font-sans antialiased; background-image: radial-gradient(1200px 600px at 85% -10%, rgba(198,241,53,.10), transparent 60%), radial-gradient(900px 500px at -10% 30%, rgba(198,241,53,.06), transparent 60%); background-attachment: fixed; }
+::selection { background: #C6F135; color: #0A0A0A; }
+* { scrollbar-width: thin; scrollbar-color: #2E2E2E transparent; }
+
+@layer components {
+  .glass { @apply bg-white/[0.04] backdrop-blur-xl border border-white/10 rounded-3xl; }
+  .glass-strong { @apply bg-ink-800/80 backdrop-blur-2xl border border-white/10 rounded-3xl; }
+  .h-display { @apply font-display font-extrabold tracking-tight uppercase leading-[0.95]; }
+  .label { @apply text-[11px] uppercase tracking-[0.14em] text-white/50 font-semibold; }
+  .btn { @apply inline-flex items-center justify-center gap-2 rounded-full px-5 py-2.5 text-sm font-semibold transition active:scale-[.97] disabled:opacity-40 disabled:pointer-events-none select-none; }
+  .btn-lime { @apply btn bg-lime text-ink hover:bg-lime-300 shadow-[0_0_30px_-6px_rgba(198,241,53,.6)]; }
+  .btn-ghost { @apply btn bg-white/5 text-paper hover:bg-white/10 border border-white/10; }
+  .btn-danger { @apply btn bg-bad/15 text-bad hover:bg-bad/25 border border-bad/30; }
+  .btn-sm { @apply px-3.5 py-1.5 text-xs; }
+  .input { @apply w-full rounded-2xl bg-white/5 border border-white/10 px-4 py-2.5 text-sm text-paper placeholder:text-white/30 focus:outline-none focus:border-lime/70 focus:ring-2 focus:ring-lime/20; }
+  .chip { @apply inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold border; }
+  .tbl th { @apply label text-left font-semibold px-3 py-2 whitespace-nowrap; }
+  .tbl td { @apply px-3 py-2.5 border-t border-white/5 text-sm align-middle; }
+}
+.glow-lime { box-shadow: 0 0 80px -10px rgba(198,241,53,.45); }
+.blob { position: absolute; border-radius: 9999px; filter: blur(90px); background: #C6F135; opacity: .22; pointer-events: none; }
+@keyframes pulse-dot { 0%,100% { opacity: 1; transform: scale(1) } 50% { opacity: .35; transform: scale(.7) } }
+.live-dot { width: 8px; height: 8px; border-radius: 9999px; background: #C6F135; animation: pulse-dot 1.4s infinite; }
+@media print { body { background: #fff; color: #000; } .no-print { display: none !important; } }
