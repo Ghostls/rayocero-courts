@@ -1,0 +1,331 @@
+.rayocero-tv {
+  --tv-inline: clamp(0.75rem, 3vw, 3.5rem);
+  --tv-gap: clamp(0.45rem, 1.35vh, 1.1rem);
+  --tv-sponsor-height: clamp(2.45rem, 8.2vh, 6rem);
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+.rayocero-tv-header,
+.rayocero-tv-stage,
+.rayocero-tv-sponsors {
+  padding-inline: var(--tv-inline);
+}
+
+.rayocero-tv-header,
+.rayocero-tv-brand,
+.rayocero-tv-controls,
+.rayocero-tv-event,
+.rayocero-tv-heading,
+.rayocero-tv-pages {
+  display: flex;
+  align-items: center;
+  gap: var(--tv-gap);
+  min-width: 0;
+}
+
+.rayocero-tv-header,
+.rayocero-tv-event,
+.rayocero-tv-heading {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.rayocero-tv-header {
+  padding-block: var(--tv-gap);
+}
+
+.rayocero-tv-logo {
+  width: clamp(8rem, 17vw, 21rem);
+}
+
+.rayocero-tv-brand,
+.rayocero-tv-controls,
+.rayocero-tv-pages {
+  flex-shrink: 0;
+}
+
+.rayocero-tv-controls {
+  flex-wrap: wrap;
+  flex-shrink: 1;
+  max-width: 100%;
+  gap: 0.35rem;
+}
+
+.rayocero-tv-stage,
+.rayocero-tv-board {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  gap: var(--tv-gap);
+}
+
+.rayocero-tv-stage {
+  padding-block: var(--tv-gap);
+}
+
+.rayocero-tv-event,
+.rayocero-tv-issue {
+  font-size: clamp(0.72rem, 1.65vh, 1.25rem);
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.rayocero-tv-event > p:first-child {
+  min-width: 0;
+}
+
+.rayocero-tv-date {
+  font-size: clamp(0.78rem, 1.9vh, 1.4rem);
+  line-height: 1.18;
+}
+
+.rayocero-tv-title {
+  margin-top: 0.15em;
+  font-size: clamp(1.35rem, 5vh, 3.65rem);
+  line-height: 1.04;
+  overflow-wrap: anywhere;
+}
+
+.rayocero-tv-pages {
+  gap: 0.35rem;
+  font-size: 0.8rem;
+}
+
+.rayocero-tv-grid {
+  display: grid;
+  gap: var(--tv-gap);
+  min-width: 0;
+  min-height: 0;
+}
+
+.rayocero-tv-result,
+.rayocero-tv-result-card {
+  min-width: 0;
+  min-height: 0;
+  overflow-wrap: anywhere;
+}
+
+.rayocero-tv .rayocero-tv-result-card,
+.rayocero-tv-game {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: clamp(0.2rem, 0.85vh, 0.65rem);
+  height: 100%;
+  padding: clamp(0.55rem, 1.65vh, 1.35rem);
+}
+
+.rayocero-tv-result-meta {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 0.65rem;
+  color: rgba(255, 255, 255, 0.74);
+  font-size: clamp(0.72rem, 2.1vh, 1.35rem);
+  line-height: 1.2;
+}
+
+.rayocero-tv-result-lines,
+.rayocero-tv-side {
+  font-size: clamp(0.86rem, 3.1vh, 2.05rem);
+  line-height: 1.2;
+}
+
+.rayocero-tv-result-lines {
+  display: flex;
+  flex-direction: column;
+  gap: clamp(0.15rem, 0.55vh, 0.5rem);
+}
+
+.rayocero-tv-score {
+  font-size: clamp(1rem, 3.5vh, 2.45rem);
+  line-height: 1.12;
+  white-space: pre-wrap;
+}
+
+.rayocero-tv-side {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.5rem;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  padding-top: 0.2em;
+}
+
+.rayocero-tv-table {
+  min-height: 0;
+  overflow: auto;
+  font-size: clamp(0.72rem, 2.1vh, 1.7rem);
+}
+
+.rayocero-tv-table th,
+.rayocero-tv-table td {
+  padding: clamp(0.22rem, 1.04vh, 0.85rem) clamp(0.45rem, 1.25vw, 1.15rem);
+  overflow-wrap: anywhere;
+}
+
+.rayocero-tv-empty {
+  display: grid;
+  flex: 1 1 auto;
+  align-content: center;
+  gap: var(--tv-gap);
+  padding-block: var(--tv-gap);
+}
+
+.rayocero-tv-sponsors {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: clamp(0.4rem, 1vw, 1rem);
+  padding-block: var(--tv-gap);
+  border-top: 1px solid rgba(198, 241, 53, 0.3);
+  background: #171c14;
+}
+
+.rayocero-tv-sponsor-track {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.rayocero-tv-sponsor-list {
+  display: flex;
+  justify-content: center;
+  gap: clamp(0.22rem, 1vw, 0.85rem);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rayocero-tv-sponsor {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  flex: 0 1 16rem;
+  min-width: 0;
+  height: var(--tv-sponsor-height);
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 0.45rem;
+  background: rgba(255, 255, 255, 0.05);
+  padding: 0.14rem 0.25rem;
+  color: rgba(255, 255, 255, 0.78);
+  text-align: center;
+  font-size: clamp(0.66rem, 1.7vh, 1.12rem);
+  line-height: 1.1;
+}
+
+.rayocero-tv-sponsor img {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  object-fit: contain;
+}
+
+.rayocero-tv-credit {
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: clamp(0.3rem, 0.85vw, 0.8rem);
+  align-items: center;
+  flex: 0 0 auto;
+  width: clamp(9.5rem, 20vw, 23rem);
+  height: var(--tv-sponsor-height);
+  padding: 0.2rem clamp(0.42rem, 0.85vw, 0.85rem);
+  border: 1px solid rgba(198, 241, 53, 0.23);
+  border-left: 2px solid rgba(198, 241, 53, 0.75);
+  border-radius: 0.45rem;
+  background: #121610;
+  color: rgba(255, 255, 255, 0.8);
+  font-size: clamp(0.62rem, 1.65vh, 1.2rem);
+  line-height: 1.12;
+}
+
+.rayocero-tv-credit img {
+  width: 100%;
+  height: calc(var(--tv-sponsor-height) - 0.5rem);
+  object-fit: contain;
+  object-position: right center;
+}
+
+.rayocero-tv-credit strong {
+  text-align: right;
+  color: #fff;
+}
+
+@media (max-width: 479px) {
+  .rayocero-tv-sponsors {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .rayocero-tv-credit {
+    align-self: flex-end;
+    width: 12rem;
+    max-width: 100%;
+  }
+}
+
+@media (min-width: 620px) and (orientation: landscape) {
+  .rayocero-tv {
+    height: 100vh;
+    height: 100dvh;
+  }
+
+  .rayocero-tv-grid {
+    flex: 1 1 0;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: repeat(2, minmax(0, 1fr));
+  }
+
+  .rayocero-tv-result-card {
+    justify-content: center;
+  }
+}
+
+@media (min-width: 620px) and (max-width: 800px) and (orientation: landscape) {
+  .rayocero-tv-control-caption {
+    display: none;
+  }
+}
+
+@media (min-width: 620px) and (max-height: 420px) and (orientation: landscape) {
+  .rayocero-tv {
+    --tv-gap: 0.28rem;
+    --tv-sponsor-height: 1.9rem;
+  }
+
+  .rayocero-tv-logo {
+    width: 7rem;
+  }
+
+  .rayocero-tv-date {
+    font-size: 0.72rem;
+  }
+
+  .rayocero-tv-credit {
+    width: 10.5rem;
+  }
+
+  .rayocero-tv-title {
+    font-size: clamp(1.08rem, 4.6vh, 1.35rem);
+  }
+
+  .rayocero-tv-header .btn-sm,
+  .rayocero-tv-pages .btn-sm {
+    padding-block: 0.25rem;
+  }
+
+  .rayocero-tv .rayocero-tv-result-card,
+  .rayocero-tv-game {
+    padding: 0.35rem 0.5rem;
+  }
+
+  .rayocero-tv-result-lines,
+  .rayocero-tv-side {
+    font-size: 0.78rem;
+  }
+}
