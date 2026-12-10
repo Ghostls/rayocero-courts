@@ -184,8 +184,8 @@ function makeBoards(feed: Feed, code: string) {
   const boards: Board[] = [
     ...chunks(live,4).map((games,i)=>({ id:`live-${i}`,title:'Ahora en cancha',subtitle:'Partidos en juego o en cancha',games, duration: DEFAULT_DURATION })),
     ...resultBoards,
-    ...agendaBoards,
     ...highlightBoards,
+    ...agendaBoards,
   ];
   for (const category of feed.categories) {
     const groups = new Map<string, { label: string; games: Game[] }>();
@@ -249,6 +249,22 @@ function GameCard({ game, title, timeZone, agenda, now, result }: {
   </article>;
 }
 
+function HighlightGrid({ files, visible }: { files: readonly string[]; visible: boolean }) {
+  const grid = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!visible) return;
+    const clips = grid.current?.querySelectorAll('video');
+    clips?.forEach(clip => { void clip.play().catch(() => {}); });
+    return () => clips?.forEach(clip => clip.pause());
+  }, [visible]);
+
+  return <div ref={grid} className={visible ? 'rayocero-tv-highlights' : 'hidden'} aria-hidden={!visible}>
+    {files.map((file,index) => <video key={`${index}-${file}`} className="rayocero-tv-highlight"
+      src={`${import.meta.env.BASE_URL}highlights/${encodeURIComponent(file)}`}
+      aria-label={`Jugada destacada ${index + 1}`} muted playsInline loop preload="auto" />)}
+  </div>;
+}
+
 export default function RayoceroTV({ db }: { db: SupabaseClient }) {
   const { code = '' } = useParams();
   const [feed,setFeed] = useState<Feed | null>();
@@ -290,7 +306,9 @@ export default function RayoceroTV({ db }: { db: SupabaseClient }) {
   const total = boards.length;
   const index = Math.max(0,boards.findIndex(item => item.id === selectedBoard));
   const board = boards[index];
-  const next = boards[(index+1) % total]?.id;
+  const nextBoard = boards[(index+1) % total];
+  const next = nextBoard?.id;
+  const highlightBoard = board?.highlights ? board : nextBoard?.highlights ? nextBoard : undefined;
   const boardId = board?.id;
   const duration = board?.duration ?? DEFAULT_DURATION;
   const titles=useMemo(()=>new Map(feed?.categories.map(category=>[category.id,category.name])),[feed]);
@@ -360,11 +378,8 @@ export default function RayoceroTV({ db }: { db: SupabaseClient }) {
           {board.games?.map(game => <GameCard key={game.id} game={game} title={titles.get(game.category_id)}
             timeZone={feed?.tz} agenda={board.agenda} now={board.now} />)}
         </div>}
-        {board.highlights && <div key={board.id} className="rayocero-tv-highlights">
-          {board.highlights.map((file,index) => <video key={index} className="rayocero-tv-highlight"
-            src={`${import.meta.env.BASE_URL}highlights/${encodeURIComponent(file)}`}
-            aria-label={`Jugada destacada ${index + 1}`} autoPlay muted playsInline loop preload="metadata" />)}
-        </div>}
+        {highlightBoard?.highlights && <HighlightGrid key={highlightBoard.id}
+          files={highlightBoard.highlights} visible={highlightBoard.id === boardId} />}
         {board.table && <div className="rayocero-tv-table rounded-2xl border border-white/10 bg-white/5">
           <table className="w-full text-left">
             <thead className="bg-lime/10 text-lime"><tr>{['Pos.','Pareja','PJ','PG','Pts.'].map(column=><th key={column} scope="col" className="px-3 py-3 sm:px-5">{column}</th>)}</tr></thead>
