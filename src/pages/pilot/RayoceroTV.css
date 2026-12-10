@@ -276,7 +276,8 @@
   }
 }
 
-@media (min-width: 620px) and (orientation: landscape) {
+@media (min-width: 620px) and (orientation: landscape),
+       (min-width: 480px) and (min-aspect-ratio: 9/10) and (max-aspect-ratio: 11/10) {
   .rayocero-tv {
     height: 100vh;
     height: 100dvh;
@@ -290,6 +291,71 @@
 
   .rayocero-tv-result-card {
     justify-content: center;
+  }
+}
+
+@media (min-width: 480px) and (min-aspect-ratio: 9/10) and (max-aspect-ratio: 11/10) {
+  .rayocero-tv {
+    --tv-inline: 3.5vmin;
+    --tv-gap: clamp(0.35rem, 1.35vmin, 1.25rem);
+  }
+
+  .rayocero-tv-heading {
+    align-items: flex-end;
+  }
+
+  .rayocero-tv-title {
+    font-size: clamp(1.35rem, 5vmin, 4rem);
+  }
+
+  .rayocero-tv .rayocero-tv-result-card,
+  .rayocero-tv-game {
+    justify-content: center;
+    gap: clamp(0.3rem, 1vmin, 1.2rem);
+    padding: clamp(0.55rem, 2vmin, 2rem);
+  }
+
+  .rayocero-tv-result-meta {
+    font-size: clamp(0.72rem, 2vmin, 1.6rem);
+  }
+
+  .rayocero-tv-result-lines,
+  .rayocero-tv-side {
+    font-size: clamp(0.88rem, 2.65vmin, 2.2rem);
+  }
+
+  .rayocero-tv-score {
+    margin-top: 0.2em;
+    font-size: clamp(1.15rem, 4.2vmin, 3.75rem);
+  }
+}
+
+@media (min-width: 480px) and (max-width: 580px) and (min-aspect-ratio: 9/10) and (max-aspect-ratio: 11/10) {
+  .rayocero-tv {
+    --tv-gap: 0.32rem;
+  }
+
+  .rayocero-tv-control-caption {
+    display: none;
+  }
+
+  .rayocero-tv-header .btn-sm,
+  .rayocero-tv-pages .btn-sm {
+    padding: 0.25rem 0.5rem;
+  }
+
+  .rayocero-tv .rayocero-tv-result-card,
+  .rayocero-tv-game {
+    padding: 0.45rem;
+  }
+
+  .rayocero-tv-result-lines,
+  .rayocero-tv-side {
+    font-size: 0.8rem;
+  }
+
+  .rayocero-tv-score {
+    font-size: 1.12rem;
   }
 }
 
@@ -339,5 +405,35 @@
   .rayocero-tv-result-lines,
   .rayocero-tv-side {
     font-size: 0.78rem;
+  }
+}
+
+.rayocero-tv-highlights {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--tv-gap);
+  min-height: 0;
+}
+
+.rayocero-tv-highlight {
+  display: block;
+  width: 100%;
+  min-height: 0;
+  aspect-ratio: 9 / 16;
+  object-fit: contain;
+  background: #090b09;
+  border-radius: 0.7rem;
+}
+
+@media (min-width: 620px) and (orientation: landscape),
+       (min-width: 480px) and (min-aspect-ratio: 9/10) and (max-aspect-ratio: 11/10) {
+  .rayocero-tv-highlights {
+    flex: 1 1 0;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .rayocero-tv-highlight {
+    height: 100%;
   }
 }

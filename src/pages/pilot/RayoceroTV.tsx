@@ -7,6 +7,7 @@ import { validateMatch, type Ruleset, type SetScore } from '../../engine/scoring
 import { dateKey, fmtDateLong, fmtTime12 } from '../../lib/time';
 import { Logo } from '../../ui/kit';
 import { OfficialResultCard, readOfficialResults, type OfficialResult } from './OfficialResults';
+import { TV_HIGHLIGHTS } from './rayoceroTVHighlights';
 import './RayoceroTV.css';
 
 interface Game {
@@ -24,6 +25,7 @@ type Result = { id: string; version: string; time: number; game: Game } |
 interface Board {
   id: string; title: string; subtitle: string; duration: number;
   games?: Game[]; results?: Result[]; agenda?: boolean; now?: number;
+  highlights?: readonly string[];
   table?: ReturnType<typeof standings>; names?: Map<string, string>;
 }
 
@@ -93,7 +95,7 @@ function fixtureKey(category: string, phase: string, home: string | null, away: 
   return JSON.stringify([category, normalized(phase), ...[key(home),key(away)].sort()]);
 }
 
-function makeBoards(feed: Feed) {
+function makeBoards(feed: Feed, code: string) {
   const serverTime = Date.parse(feed.as_of);
   const now = Number.isFinite(serverTime) ? serverTime : Date.now();
   const today = dateKey(now, feed.tz);
@@ -150,7 +152,8 @@ function makeBoards(feed: Feed) {
     if (ended(game) && (game.sets.length || game.winner || game.mstatus === 'WALKOVER' || game.mstatus === 'RETIRADO')) {
       addResult(day,{ id: game.id, version: JSON.stringify([game.sets,game.winner,game.mstatus]),
         time: Date.parse(game.actual_end ?? date ?? ''), game });
-    } else if ((game.status === 'READY' || game.status === 'PENDING')
+    } else if (game.starts_at && Date.parse(game.starts_at) >= now
+      && (game.status === 'READY' || game.status === 'PENDING')
       && ['PROGRAMADO','LLAMADO','SUSPENDIDO'].includes(game.mstatus)) {
       const rows = agendaByDay.get(day) ?? [];
       rows.push(game);
@@ -164,7 +167,7 @@ function makeBoards(feed: Feed) {
   const agenda = (agendaByDay.get(day) ?? []).sort((a,b) =>
     Date.parse(a.starts_at ?? '') - Date.parse(b.starts_at ?? '') || a.number-b.number);
   const agendaBoards: Board[] = chunks(agenda,4).map((games,index) => ({
-    id: `agenda-${day}-${index}`, title: day === today ? 'Agenda de hoy' : 'Próximos partidos',
+    id: `agenda-${day}-${index}`, title: 'Próximos partidos',
     subtitle: dateLabel, games, agenda: true, now, duration: UPCOMING_DURATION,
   }));
   const resultRows = (resultsByDay.get(day) ?? []).sort((a,b) => b.time-a.time || a.id.localeCompare(b.id));
@@ -172,11 +175,17 @@ function makeBoards(feed: Feed) {
     id: `results-${day}-${index}`, title: day === today ? 'Resultados de hoy' : 'Resultados oficiales',
     subtitle: dateLabel, results, duration: RESULT_DURATION,
   }));
+  const highlights = TV_HIGHLIGHTS[code.trim().toUpperCase()];
+  const highlightBoards: Board[] = highlights
+    ? chunks([...highlights.files],4).map((files,page) => ({
+      id: `highlights-${page}`, title: 'Highlights', subtitle: '',
+      highlights: files, duration: highlights.secondsPerPage * 1_000,
+    })) : [];
   const boards: Board[] = [
     ...chunks(live,4).map((games,i)=>({ id:`live-${i}`,title:'Ahora en cancha',subtitle:'Partidos en juego o en cancha',games, duration: DEFAULT_DURATION })),
-    ...(agendaBoards.length ? [agendaBoards[0]] : []),
     ...resultBoards,
-    ...agendaBoards.slice(1),
+    ...agendaBoards,
+    ...highlightBoards,
   ];
   for (const category of feed.categories) {
     const groups = new Map<string, { label: string; games: Game[] }>();
@@ -277,7 +286,7 @@ export default function RayoceroTV({ db }: { db: SupabaseClient }) {
     return ()=>{ request.abort(); window.clearInterval(timer); };
   },[db,code]);
 
-  const boards=useMemo(()=>feed ? makeBoards(feed) : [],[feed]);
+  const boards=useMemo(()=>feed ? makeBoards(feed,code) : [],[feed,code]);
   const total = boards.length;
   const index = Math.max(0,boards.findIndex(item => item.id === selectedBoard));
   const board = boards[index];
@@ -335,7 +344,7 @@ export default function RayoceroTV({ db }: { db: SupabaseClient }) {
       {board ? <section className="rayocero-tv-board">
         <div className="rayocero-tv-heading">
           <div className="min-w-0">
-            <p className="rayocero-tv-date font-bold text-lime">{board.subtitle}</p>
+            {board.subtitle && <p className="rayocero-tv-date font-bold text-lime">{board.subtitle}</p>}
             <h1 className="rayocero-tv-title h-display">{board.title}</h1>
           </div>
           {total>1 && <nav className="rayocero-tv-pages" aria-label="Pantallas de Rayocero TV">
@@ -350,6 +359,11 @@ export default function RayoceroTV({ db }: { db: SupabaseClient }) {
             : <GameCard key={row.id} game={row.game} title={titles.get(row.game.category_id)} timeZone={feed?.tz} result />)}
           {board.games?.map(game => <GameCard key={game.id} game={game} title={titles.get(game.category_id)}
             timeZone={feed?.tz} agenda={board.agenda} now={board.now} />)}
+        </div>}
+        {board.highlights && <div key={board.id} className="rayocero-tv-highlights">
+          {board.highlights.map((file,index) => <video key={index} className="rayocero-tv-highlight"
+            src={`${import.meta.env.BASE_URL}highlights/${encodeURIComponent(file)}`}
+            aria-label={`Jugada destacada ${index + 1}`} autoPlay muted playsInline loop preload="metadata" />)}
         </div>}
         {board.table && <div className="rayocero-tv-table rounded-2xl border border-white/10 bg-white/5">
           <table className="w-full text-left">
