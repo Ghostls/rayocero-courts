@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { Link, useParams } from 'react-router-dom';
 import { ChevronLeft, ChevronRight, Maximize, Pause, Play, Tv } from 'lucide-react';
@@ -18,9 +18,12 @@ interface Game {
 }
 interface Category { id: string; name: string; rules: Ruleset }
 interface Feed { name: string; tz: string; as_of: string; categories: Category[]; matches: Game[]; official?: OfficialResult[] }
+type Result = { id: string; version: string; time: number; game: Game } |
+  { id: string; version: string; time: number; official: OfficialResult };
+
 interface Board {
   id: string; title: string; subtitle: string; duration: number;
-  games?: Game[]; official?: OfficialResult[]; upcoming?: boolean;
+  games?: Game[]; results?: Result[]; agenda?: boolean; now?: number;
   table?: ReturnType<typeof standings>; names?: Map<string, string>;
 }
 
@@ -75,55 +78,111 @@ function SponsorCarousel({ paused }: { paused: boolean }) {
   </footer>;
 }
 
+function normalized(value: string) {
+  return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim().replace(/\s+/g, ' ');
+}
+
+function groupLabel(game: Game) {
+  const label = game.group_id?.trim() || game.round_name.match(/grupo\s+[^·|]+/i)?.[0]?.trim();
+  return label && !/^grupo\b/i.test(label) ? `Grupo ${label}` : label || (game.draw_kind === 'RR' ? 'Fase de grupos' : game.round_name);
+}
+
+function fixtureKey(category: string, phase: string, home: string | null, away: string | null) {
+  if (!home || !away) return null;
+  const key = (pair: string) => pair.split('/').map(normalized).sort().join('/');
+  return JSON.stringify([category, normalized(phase), ...[key(home),key(away)].sort()]);
+}
+
 function makeBoards(feed: Feed) {
-  const officialByDay = new Map<string, OfficialResult[]>();
-  const published = new Set<string>();
-  for (const result of feed.official ?? []) {
-    if (result.match_id) published.add(result.match_id);
-    const day = dateKey(Date.parse(result.played_at), feed.tz);
-    const rows = officialByDay.get(day) ?? [];
-    rows.push(result);
-    officialByDay.set(day, rows);
-  }
-  const live = feed.matches.filter(game=>LIVE.has(game.mstatus) && !published.has(game.id));
-  const results = feed.matches.filter(game=>(ENDED.has(game.mstatus) || game.status==='DONE') && !published.has(game.id))
-    .sort((a,b)=>(b.actual_end ?? b.starts_at ?? '').localeCompare(a.actual_end ?? a.starts_at ?? '') || b.number-a.number);
-  const upcomingByDay = new Map<string, Game[]>();
   const serverTime = Date.parse(feed.as_of);
   const now = Number.isFinite(serverTime) ? serverTime : Date.now();
-  const upcoming = feed.matches
-    .filter(game => !published.has(game.id) && (game.status === 'READY' || game.status === 'PENDING')
-      && (game.mstatus === 'PROGRAMADO' || game.mstatus === 'LLAMADO'))
-    .map(game => ({ game, start: Date.parse(game.starts_at ?? '') }))
-    .filter(({ start }) => start >= now)
-    .sort((a, b) => a.start - b.start || a.game.number - b.game.number);
-  for (const { game, start } of upcoming) {
-    const day = dateKey(start, feed.tz);
-    const games = upcomingByDay.get(day) ?? [];
-    games.push(game);
-    upcomingByDay.set(day, games);
+  const today = dateKey(now, feed.tz);
+  const dateCache = new Map<string, string>();
+  function dayOf(value: string | null) {
+    if (!value) return '';
+    if (!dateCache.has(value)) {
+      const instant = Date.parse(value);
+      dateCache.set(value, Number.isFinite(instant) ? dateKey(instant, feed.tz) : '');
+    }
+    return dateCache.get(value) ?? '';
   }
-  const officialBoards = [...officialByDay.entries()]
-    .map(([day, rows]) => ({ day, rows, hasScores: rows.some(row => row.result_kind === 'SETS') }))
-    .sort((a, b) => Number(b.hasScores) - Number(a.hasScores) || b.day.localeCompare(a.day))
-    .flatMap(({ day, rows }) => chunks(rows, 4).map((official, index) => ({
-      id: `excel-${day}-${index}`, title: 'Resultados oficiales', subtitle: fmtDateLong(day), official, duration: RESULT_DURATION,
-    })));
+  const official = feed.official ?? [];
+  const matches = new Map(feed.matches.map(game => [game.id, game]));
+  const officialKeys = new Map<string, number>();
+  const scheduledKeys = new Map<string, Game[]>();
+  for (const game of feed.matches) {
+    const key = fixtureKey(game.category_id,groupLabel(game),game.home,game.away);
+    if (key) scheduledKeys.set(key,[...(scheduledKeys.get(key) ?? []),game]);
+  }
+  for (const row of official) {
+    const key = fixtureKey(row.category_id,row.phase_label,row.home_label,row.away_label);
+    if (key) officialKeys.set(key,(officialKeys.get(key) ?? 0)+1);
+  }
+  const covered = new Set<string>();
+  const resultsByDay = new Map<string, Result[]>();
+  function addResult(day: string, result: Result) {
+    if (!day) return;
+    const rows = resultsByDay.get(day) ?? [];
+    rows.push(result);
+    resultsByDay.set(day,rows);
+  }
+  const ended = (game: Game) => ENDED.has(game.mstatus) || game.status === 'DONE';
+  for (const row of official) {
+    const day = dayOf(row.played_at);
+    const key = fixtureKey(row.category_id,row.phase_label,row.home_label,row.away_label);
+    const candidates = key && officialKeys.get(key) === 1 ? scheduledKeys.get(key) : undefined;
+    const game = (row.match_id ? matches.get(row.match_id) : undefined) ?? (candidates?.length === 1 ? candidates[0] : undefined);
+    // Un marcador por sets guardado en el panel reemplaza un W.O. de la planilla para el mismo cruce.
+    if (game && row.result_kind === 'WO' && ended(game) && game.sets.length) continue;
+    if (game) covered.add(game.id);
+    addResult(day,{ id: `excel-${row.source_row}`,
+      version: JSON.stringify([row.result_label,row.result_kind,row.home_label,row.away_label]),
+      time: Date.parse(row.played_at), official: row });
+  }
+
+  const live = feed.matches.filter(game => LIVE.has(game.mstatus) && !covered.has(game.id));
+  const agendaByDay = new Map<string, Game[]>();
+  for (const game of feed.matches) {
+    if (covered.has(game.id)) continue;
+    const date = game.starts_at ?? game.actual_end;
+    const day = dayOf(date);
+    if (!day) continue;
+    if (ended(game) && (game.sets.length || game.winner || game.mstatus === 'WALKOVER' || game.mstatus === 'RETIRADO')) {
+      addResult(day,{ id: game.id, version: JSON.stringify([game.sets,game.winner,game.mstatus]),
+        time: Date.parse(game.actual_end ?? date ?? ''), game });
+    } else if ((game.status === 'READY' || game.status === 'PENDING')
+      && ['PROGRAMADO','LLAMADO','SUSPENDIDO'].includes(game.mstatus)) {
+      const rows = agendaByDay.get(day) ?? [];
+      rows.push(game);
+      agendaByDay.set(day,rows);
+    }
+  }
+  const nextDay = [...agendaByDay.keys()].filter(day => day > today).sort()[0];
+  const latestResult = [...resultsByDay.keys()].filter(day => day < today).sort().at(-1);
+  const day = live.length || agendaByDay.has(today) || resultsByDay.has(today) ? today : nextDay ?? latestResult ?? today;
+  const dateLabel = fmtDateLong(day);
+  const agenda = (agendaByDay.get(day) ?? []).sort((a,b) =>
+    Date.parse(a.starts_at ?? '') - Date.parse(b.starts_at ?? '') || a.number-b.number);
+  const agendaBoards: Board[] = chunks(agenda,4).map((games,index) => ({
+    id: `agenda-${day}-${index}`, title: day === today ? 'Agenda de hoy' : 'Próximos partidos',
+    subtitle: dateLabel, games, agenda: true, now, duration: UPCOMING_DURATION,
+  }));
+  const resultRows = (resultsByDay.get(day) ?? []).sort((a,b) => b.time-a.time || a.id.localeCompare(b.id));
+  const resultBoards: Board[] = chunks(resultRows,4).map((results,index) => ({
+    id: `results-${day}-${index}`, title: day === today ? 'Resultados de hoy' : 'Resultados oficiales',
+    subtitle: dateLabel, results, duration: RESULT_DURATION,
+  }));
   const boards: Board[] = [
     ...chunks(live,4).map((games,i)=>({ id:`live-${i}`,title:'Ahora en cancha',subtitle:'Partidos en juego o en cancha',games, duration: DEFAULT_DURATION })),
-    ...officialBoards,
-    ...chunks(results.slice(0,16),4).map((games,i)=>({ id:`results-${i}`,title:'Últimos resultados',subtitle:'Marcadores registrados',games, duration: RESULT_DURATION })),
-    ...[...upcomingByDay].flatMap(([day, matches]) => chunks(matches, 4).map((games, index) => ({
-      id: `upcoming-${day}-${index}`, title: 'Próximos partidos', subtitle: fmtDateLong(day), games,
-      upcoming: true, duration: UPCOMING_DURATION,
-    }))),
+    ...(agendaBoards.length ? [agendaBoards[0]] : []),
+    ...resultBoards,
+    ...agendaBoards.slice(1),
   ];
   for (const category of feed.categories) {
     const groups = new Map<string, { label: string; games: Game[] }>();
     for (const game of feed.matches) {
       if (game.category_id!==category.id || game.draw_kind!=='RR') continue;
-      const groupName = game.group_id?.trim() || game.round_name.match(/grupo\s+[^·|]+/i)?.[0]?.trim() || 'Fase de grupos';
-      const label = /^(grupo\b|fase de grupos$)/i.test(groupName) ? groupName : `Grupo ${groupName}`;
+      const label = groupLabel(game) || 'Fase de grupos';
       const id = `${game.draw_id}:${label}`;
       const group = groups.get(id) ?? { label,games:[] };
       group.games.push(game);
@@ -151,7 +210,7 @@ function makeBoards(feed: Feed) {
         if (!score.complete || (game.winner && game.winner!==winner)) continue;
         counted.push({a:game.slot_a,b:game.slot_b,setsA:score.setsA,setsB:score.setsB,gamesA:score.gamesA,gamesB:score.gamesB});
       }
-      if (!counted.length) continue;
+      if (!counted.length || !group.games.some(game => dayOf(game.starts_at ?? game.actual_end) === day)) continue;
       for (const [page,table] of chunks(standings([...names.keys()],counted),7).entries()) {
         boards.push({id:`${id}:${page}`,title:category.name,subtitle:`${group.label} · Clasificación provisional`,table,names,duration:DEFAULT_DURATION});
       }
@@ -160,19 +219,42 @@ function makeBoards(feed: Feed) {
   return boards;
 }
 
+function GameCard({ game, title, timeZone, agenda, now, result }: {
+  game: Game; title?: string; timeZone?: string; agenda?: boolean; now?: number; result?: boolean;
+}) {
+  const time = game.starts_at ?? (result ? game.actual_end : null);
+  const status = game.mstatus === 'SUSPENDIDO' ? 'Suspendido' : game.mstatus === 'LLAMADO' ? 'Llamado a cancha'
+    : game.starts_at && now !== undefined && Date.parse(game.starts_at) < now ? 'Pendiente de resultado' : 'Programado';
+  return <article className="rayocero-tv-result rayocero-tv-game rounded-2xl border border-white/10 bg-white/5">
+    <p className="rayocero-tv-result-meta font-semibold">
+      <span>{[title,game.round_name,game.court || (agenda ? 'Cancha por asignar' : null)].filter(Boolean).join(' · ')}</span>
+      {time && timeZone && <time className="text-lime" dateTime={time}>{fmtTime12(Date.parse(time),timeZone)}</time>}
+    </p>
+    {([[game.home,'a',game.slot_a],[game.away,'b',game.slot_b]] as const).map(([label,side,slot])=><div key={side}
+      className="rayocero-tv-side">
+      <span className={slot && game.winner===slot ? 'font-bold text-lime' : 'font-semibold'}>{label ?? 'Pareja por definir'}</span>
+      {!agenda && <div className="flex gap-1 font-mono tabular-nums">{game.sets.map((set,i)=><span key={i} className="min-w-[2ch] text-center">{set[side]}</span>)}</div>}
+    </div>)}
+    {agenda && <p className="mt-1 text-sm text-white/65">{status}</p>}
+    {!agenda && !game.sets.length && <p className="mt-1 text-sm text-white/65">{game.mstatus==='WALKOVER'?'Walkover':game.mstatus==='RETIRADO'?'Retiro':'Sin marcador registrado'}</p>}
+  </article>;
+}
+
 export default function RayoceroTV({ db }: { db: SupabaseClient }) {
   const { code = '' } = useParams();
   const [feed,setFeed] = useState<Feed | null>();
   const [issue,setIssue] = useState('');
   const [paused,setPaused] = useState(false);
-  const [index,setIndex] = useState(0);
+  const [selectedBoard,setSelectedBoard] = useState<string>();
+  const resultVersions = useRef<Map<string, string>>();
 
   useEffect(()=>{
     let busy = false;
     const request = new AbortController();
     setFeed(undefined);
     setIssue('');
-    setIndex(0);
+    setSelectedBoard(undefined);
+    resultVersions.current = undefined;
     async function refresh() {
       if(busy || request.signal.aborted) return;
       busy=true;
@@ -196,16 +278,32 @@ export default function RayoceroTV({ db }: { db: SupabaseClient }) {
   },[db,code]);
 
   const boards=useMemo(()=>feed ? makeBoards(feed) : [],[feed]);
-  const total=boards.length;
-  const board=boards[index % Math.max(1,total)];
+  const total = boards.length;
+  const index = Math.max(0,boards.findIndex(item => item.id === selectedBoard));
+  const board = boards[index];
+  const next = boards[(index+1) % total]?.id;
   const boardId = board?.id;
   const duration = board?.duration ?? DEFAULT_DURATION;
   const titles=useMemo(()=>new Map(feed?.categories.map(category=>[category.id,category.name])),[feed]);
   useEffect(()=>{
-    if(paused || total<2 || !boardId) return;
-    const timer=window.setTimeout(()=>setIndex(value=>(value+1)%total),duration);
+    if (!feed) return;
+    const current = new Map(boards.flatMap(item => (item.results ?? []).map(row => [row.id,row.version] as const)));
+    const previous = resultVersions.current;
+    resultVersions.current = current;
+    if (!previous || paused) return;
+    const changed = boards.find(item => item.results?.some(row => previous.get(row.id) !== row.version));
+    if (changed) setSelectedBoard(changed.id);
+  },[feed,boards,paused]);
+  useEffect(()=>{
+    if(paused || total<2 || !boardId || !next) return;
+    const timer=window.setTimeout(()=>setSelectedBoard(next),duration);
     return ()=>window.clearTimeout(timer);
-  },[paused,total,boardId,duration]);
+  },[paused,total,boardId,next,duration]);
+
+  function step(offset: number) {
+    setPaused(true);
+    setSelectedBoard(boards[(index+offset+total)%total]?.id);
+  }
 
   const rotationLabel = paused ? 'Reanudar rotación' : 'Pausar rotación';
   const tvLogo = tvResources.get(TV_LOGO_RESOURCE);
@@ -241,26 +339,18 @@ export default function RayoceroTV({ db }: { db: SupabaseClient }) {
             <h1 className="rayocero-tv-title h-display">{board.title}</h1>
           </div>
           {total>1 && <nav className="rayocero-tv-pages" aria-label="Pantallas de Rayocero TV">
-            <button type="button" className="btn-ghost btn-sm" aria-label="Pantalla anterior" onClick={()=>{setPaused(true);setIndex(value=>(value+total-1)%total);}}><ChevronLeft size={18} aria-hidden="true" /></button>
-            <span className="font-mono">{index%total+1} / {total}</span>
-            <button type="button" className="btn-ghost btn-sm" aria-label="Pantalla siguiente" onClick={()=>{setPaused(true);setIndex(value=>(value+1)%total);}}><ChevronRight size={18} aria-hidden="true" /></button>
+            <button type="button" className="btn-ghost btn-sm" aria-label="Pantalla anterior" onClick={()=>step(-1)}><ChevronLeft size={18} aria-hidden="true" /></button>
+            <span className="font-mono">{index+1} / {total}</span>
+            <button type="button" className="btn-ghost btn-sm" aria-label="Pantalla siguiente" onClick={()=>step(1)}><ChevronRight size={18} aria-hidden="true" /></button>
           </nav>}
         </div>
-        {board.official && <div className="rayocero-tv-grid">
-          {board.official.map(result => <OfficialResultCard key={result.source_row} result={result} timeZone={feed?.tz ?? 'America/Caracas'} tv />)}
+        {(board.results || board.games) && <div className="rayocero-tv-grid">
+          {board.results?.map(row => 'official' in row
+            ? <OfficialResultCard key={row.id} result={row.official} timeZone={feed?.tz ?? 'America/Caracas'} tv />
+            : <GameCard key={row.id} game={row.game} title={titles.get(row.game.category_id)} timeZone={feed?.tz} result />)}
+          {board.games?.map(game => <GameCard key={game.id} game={game} title={titles.get(game.category_id)}
+            timeZone={feed?.tz} agenda={board.agenda} now={board.now} />)}
         </div>}
-        {board.games && <div className="rayocero-tv-grid">{board.games.map(game=><article key={game.id} className="rayocero-tv-result rayocero-tv-game rounded-2xl border border-white/10 bg-white/5">
-          <p className="rayocero-tv-result-meta font-semibold">
-            <span>{[titles.get(game.category_id),game.round_name,game.court || (board.upcoming ? 'Cancha por asignar' : null)].filter(Boolean).join(' · ')}</span>
-            {board.upcoming && game.starts_at && feed && <time className="text-lime" dateTime={game.starts_at}>{fmtTime12(Date.parse(game.starts_at), feed.tz)}</time>}
-          </p>
-          {([[game.home,'a',game.slot_a],[game.away,'b',game.slot_b]] as const).map(([label,side,slot])=><div key={side}
-            className="rayocero-tv-side">
-            <span className={slot && game.winner===slot ? 'font-bold text-lime' : 'font-semibold'}>{label ?? 'Pareja por definir'}</span>
-            <div className="flex gap-1 font-mono tabular-nums">{game.sets.map((set,i)=><span key={i} className="min-w-[2ch] text-center">{set[side]}</span>)}</div>
-          </div>)}
-          {!board.upcoming && !game.sets.length && <p className="mt-1 text-sm text-white/65">{game.mstatus==='WALKOVER'?'Walkover':game.mstatus==='RETIRADO'?'Retiro':'Sin marcador registrado'}</p>}
-        </article>)}</div>}
         {board.table && <div className="rayocero-tv-table rounded-2xl border border-white/10 bg-white/5">
           <table className="w-full text-left">
             <thead className="bg-lime/10 text-lime"><tr>{['Pos.','Pareja','PJ','PG','Pts.'].map(column=><th key={column} scope="col" className="px-3 py-3 sm:px-5">{column}</th>)}</tr></thead>

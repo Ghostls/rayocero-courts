@@ -15,6 +15,7 @@ import { DeskKitOperations } from './DeskKitOperations';
 import { RegistrationCashOperations } from './RegistrationCashOperations';
 import { TournamentManagement } from './TournamentManagement';
 import { LiveDashboard } from './LiveDashboard';
+import PlayerHub, { type PlayerIdentityData } from './PlayerHub';
 import PublicLanding, { registrationOpen, usePublicDiscipline } from './PublicLanding';
 import type { Role, TStatus } from '../../types';
 
@@ -25,10 +26,15 @@ const ERROR_NO_ACCOUNT = 'Esta cuenta todavía no tiene un rol asignado para est
 interface EventRow { id: string; code: string; name: string; venue: string; status: TStatus; schedule_published: boolean; reg_open_at: string | null; reg_close_at: string | null; contact_phone: string | null; tz: string; start_date: string; end_date: string; kit_rule: 'SOLO_CHECKIN' | 'CHECKIN_Y_ALGUN_PAGO' | 'CHECKIN_Y_PAGO_TOTAL' }
 interface CategoryRow { id: string; name: string; xporty_event_id: number | null; min_age: number | null; max_age: number | null }
 interface Membership { role: Role; tournament_id: string | null }
-interface Profile { id: string; first_name: string; last_name: string; code: string }
+type Profile = PlayerIdentityData;
 type Module = 'panel' | 'parejas' | 'cuadros' | 'partidos' | 'resultados' | 'horarios' | 'mesa' | 'kits' | 'caja';
 interface ModuleItem { id: Module; label: string; visible: boolean }
-interface SignedInIdentity { userId: string; roleLabel: string }
+interface AccountAccess { userId: string; memberships: Membership[] | null }
+const NO_MEMBERSHIPS: Membership[] = [];
+
+function hasStaffRole(role: Role) {
+  return role !== 'JUGADOR' && role !== 'PUBLICO';
+}
 
 const MODULE_ICONS = {
   panel: LayoutDashboard,
@@ -53,22 +59,21 @@ function read<T>(result: Result<T>): T | null {
   return result.data;
 }
 
-async function load(db: SupabaseClient, userId: string | null, module: Module, selectedId: string): Promise<PilotData> {
+async function load(db: SupabaseClient, userId: string | null, module: Module, selectedId: string, profileOnly: boolean, memberships: Membership[]): Promise<PilotData> {
   const fields = 'id,code,name,venue,status,schedule_published,tz,start_date,end_date,kit_rule,reg_open_at,reg_close_at,contact_phone';
   const eventQuery = db.from('tournaments').select(fields).eq('demo', false);
-  const [eventResult, rolesResult, profileResult] = await Promise.all([
-    (selectedId ? eventQuery.eq('id',selectedId) : eventQuery.eq('code',TOURNAMENT)).maybeSingle<EventRow>(),
-    userId ? db.from('staff_members').select('role,tournament_id').eq('auth_user_id', userId).returns<Membership[]>() : null,
+  if (!userId) eventQuery.not('status','in','(BORRADOR,ARCHIVADO)');
+  const [eventResult, profileResult] = await Promise.all([
+    profileOnly ? null : (selectedId ? eventQuery.eq('id',selectedId) : eventQuery.eq('code',TOURNAMENT)).maybeSingle<EventRow>(),
     userId ? db.from('players').select('id,first_name,last_name,code').eq('auth_user_id', userId).maybeSingle<Profile>() : null,
   ]);
 
-  const defaultTournament = read(eventResult);
+  const defaultTournament = eventResult ? read(eventResult) : null;
   const profile = profileResult ? read(profileResult) : null;
-  const memberships = rolesResult ? read(rolesResult) ?? [] : [];
   const manager = memberships.filter(row => row.role==='SUPERADMIN' || (row.role==='DIRECTOR' && row.tournament_id!==null));
   const canCreate = manager.some(row => row.role==='SUPERADMIN' && row.tournament_id===null);
   let managed: EventRow[] = [];
-  if (manager.length) {
+  if (!profileOnly && manager.length) {
     const query=db.from('tournaments').select(fields).eq('demo',false).order('start_date',{ascending:false}).order('id');
     const managedIds=manager.flatMap(row => row.tournament_id ? [row.tournament_id] : []);
     const scope=manager.some(row => row.tournament_id===null) ? query : query.in('id',managedIds);
@@ -79,7 +84,7 @@ async function load(db: SupabaseClient, userId: string | null, module: Module, s
     .filter(row => row.tournament_id === null || row.tournament_id === tournament?.id)
     .map(row => row.role);
   const cashEnabled = roles.some(role => ['SUPERADMIN', 'DIRECTOR', 'CAJERO'].includes(role)) || !!profile;
-  const result: PilotData = { tournament, managed, canCreate, isStaff: memberships.length>0, profile, roles: [...new Set(roles)], categories: [], courts: new Map(), draws: [], charges: [], payments: [] };
+  const result: PilotData = { tournament, managed, canCreate, isStaff: memberships.some(row => hasStaffRole(row.role)), profile, roles: [...new Set(roles)], categories: [], courts: new Map(), draws: [], charges: [], payments: [] };
   if (!tournament) return result;
   const id = tournament.id;
   const [categories, courts, charges, payments, draws] = await Promise.all([
@@ -152,19 +157,25 @@ interface PilotScreen {
 
 export default function PilotApp({ db }: { db: SupabaseClient }) {
   const [session, setSession] = useState<Session | null | undefined>();
-  const [identity, setIdentity] = useState<SignedInIdentity | null>(null);
-  const roleLabel = identity?.userId === session?.user.id ? identity?.roleLabel : undefined;
+  const [access, setAccess] = useState<AccountAccess>();
+  const [accessRetry, retryAccess] = useState(0);
+  const userId = session?.user.id;
+  const currentAccess = access?.userId === userId ? access : undefined;
+  const isStaff = currentAccess?.memberships?.some(row => hasStaffRole(row.role)) ?? false;
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
   const location = useLocation();
   const go = useNavigate();
   const discipline = usePublicDiscipline();
   const screen = location.state as PilotScreen | null;
-  const requestedView = screen?.view ?? 'home';
-  const publicEvent = screen?.publicEvent;
-  const needsAccount = requestedView === 'profile' || (requestedView === 'event' && !publicEvent);
-  const view = session === null && needsAccount ? 'login' : requestedView;
-  const authDestination = screen?.authDestination ?? (requestedView === 'profile' ? 'profile' : 'event');
+  const screenView = screen?.view ?? 'home';
+  const authDestination = screen?.authDestination ?? (screenView === 'profile' ? 'profile' : 'event');
+  const requestedView = session && (screenView === 'login' || screenView === 'signup') ? authDestination : screenView;
+  const publicEvent = screenView === 'event' ? screen?.publicEvent : undefined;
+  const staffEntry = requestedView === 'event' && !publicEvent;
+  const needsAccount = requestedView === 'profile' || staffEntry;
+  const view = session === null && needsAccount ? 'login'
+    : session && currentAccess?.memberships && staffEntry && !isStaff ? 'profile' : requestedView;
   const welcome = view === 'home' && !discipline;
   const main = useRef<HTMLElement>(null);
   const previousLocation = useRef(location.key);
@@ -196,6 +207,21 @@ export default function PilotApp({ db }: { db: SupabaseClient }) {
     const { data: { subscription } } = db.auth.onAuthStateChange((_event, next) => setSession(next));
     return () => subscription.unsubscribe();
   }, [db]);
+
+  useEffect(() => {
+    if (!userId) return;
+    const request = new AbortController();
+    void (async () => {
+      try {
+        const result = await db.from('staff_members').select('role,tournament_id')
+          .eq('auth_user_id', userId).abortSignal(request.signal).returns<Membership[]>();
+        if (!request.signal.aborted) setAccess({ userId, memberships: result.error ? null : result.data ?? [] });
+      } catch {
+        if (!request.signal.aborted) setAccess({ userId, memberships: null });
+      }
+    })();
+    return () => request.abort();
+  }, [db, userId, accessRetry]);
 
   async function authenticate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -239,6 +265,7 @@ export default function PilotApp({ db }: { db: SupabaseClient }) {
       const { error } = await db.auth.signOut({ scope: 'local' });
       if (error) throw error;
       setNotice('');
+      setAccess(undefined);
       go('/', { replace: true });
     } catch (error) { setError(message(error)); }
     finally { setPending(false); }
@@ -255,12 +282,11 @@ export default function PilotApp({ db }: { db: SupabaseClient }) {
           <button type="button" aria-label="Inicio de Rayocero Courts" disabled={pending} onClick={() => { setError(''); setNotice(''); go('/'); }}><Logo /></button>
           {welcome && <h1 className="rc-welcome-title">Elige tu disciplina</h1>}
           {!welcome && session !== undefined && <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5 sm:gap-2">
-            {session && roleLabel && view==='event' && <Chip tone="info" className="hidden lg:inline-flex">{roleLabel}</Chip>}
             {view !== 'home' && !pending && <Link className="btn-ghost btn-sm" to={discipline ? location.pathname : '/'}>
               {discipline ? `Volver a ${discipline.name}` : 'Disciplinas'}
             </Link>}
             {session ? <>
-              {view!=='event' && <button type="button" className="btn-ghost btn-sm" disabled={pending} onClick={openPanel}>Panel</button>}
+              {isStaff && view==='home' && <button type="button" className="btn-ghost btn-sm" disabled={pending} onClick={openPanel}>Panel</button>}
               {view!=='profile' && <button type="button" className="btn-ghost btn-sm" aria-label="Mi perfil" disabled={pending} onClick={openProfile}>
                 <UserRound size={15} aria-hidden="true" /><span className="hidden sm:inline">Mi perfil</span>
               </button>}
@@ -292,18 +318,24 @@ export default function PilotApp({ db }: { db: SupabaseClient }) {
               </fieldset>
             </form>
           </Card>
+        ) : needsAccount && session && !currentAccess?.memberships ? (
+          currentAccess ? <Card className="space-y-3">
+            <p role="alert">No pudimos verificar el acceso de tu cuenta.</p>
+            <button type="button" className="btn-ghost" onClick={() => { setAccess(undefined); retryAccess(value => value + 1); }}>Reintentar</button>
+          </Card> : <p role="status">Comprobando acceso…</p>
         ) : <TournamentDesk key={`${session?.user.id ?? 'public'}:${view}:${publicEvent?.id ?? 'default'}`}
-          db={db} user={session?.user ?? null} firstTournament={view==='event' ? publicEvent?.id : undefined}
+          db={db} user={publicEvent ? null : session?.user ?? null}
+          memberships={publicEvent ? NO_MEMBERSHIPS : currentAccess?.memberships ?? NO_MEMBERSHIPS} firstTournament={view==='event' ? publicEvent?.id : undefined}
           registrationRequested={view==='event' && !!publicEvent?.registration} profileOnly={view==='profile'}
-          onIdentity={setIdentity} onTournament={openTournament} onProfile={openProfile} />}
+          onTournament={openTournament} onProfile={openProfile} />}
       </main>
     </div>
   );
 }
 
-function TournamentDesk({ db, user, firstTournament, registrationRequested, profileOnly, onIdentity, onTournament, onProfile }: {
+function TournamentDesk({ db, user, memberships, firstTournament, registrationRequested, profileOnly, onTournament, onProfile }: {
   db: SupabaseClient; user: User | null; firstTournament?: string; registrationRequested: boolean; profileOnly: boolean;
-  onIdentity: (identity: SignedInIdentity | null) => void;
+  memberships: Membership[];
   onTournament: (id: string, registration: boolean) => void;
   onProfile: () => void;
 }) {
@@ -324,19 +356,15 @@ function TournamentDesk({ db, user, firstTournament, registrationRequested, prof
     || (data?.profile ? ROLE_LABEL.JUGADOR : '');
 
   useEffect(() => {
-    onIdentity(userId && roleLabel ? { userId, roleLabel } : null);
-  }, [onIdentity, userId, roleLabel]);
-
-  useEffect(() => {
     let active = true;
     setLoading(true);
     setError('');
-    void load(db,userId,module,selectedTournament)
+    void load(db,userId,module,selectedTournament,profileOnly,memberships)
       .then(next => { if (active) setData(next); })
       .catch(error => { if (active) { setData(null); setError(message(error)); } })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [db,module,revision,userId,selectedTournament]);
+  }, [db,module,revision,userId,selectedTournament,profileOnly,memberships]);
 
   async function act(name: string, params: Record<string, unknown>, success: (result: unknown) => string): Promise<boolean> {
     setBusy(true);
@@ -382,11 +410,12 @@ function TournamentDesk({ db, user, firstTournament, registrationRequested, prof
   const needsProfile = user && !data.isStaff && !data.profile;
   const onboarding = needsProfile ? <PlayerProfileForm user={user} disabled={busy || loading}
     create={(first, last) => act('courts_create_player_profile', { p_first_name: first, p_last_name: last }, () => 'Perfil de jugador creado.')} /> : null;
+  if (profileOnly && data.profile) return <PlayerHub db={db} profile={data.profile} onTournament={onTournament} />;
   if (profileOnly) return <div className="mx-auto max-w-xl space-y-4">
     <h1 className="h-display text-3xl">Mi perfil</h1>
     {error && <p role="alert" className="text-bad">{error}</p>}
     {notice && <p role="status" className="text-lime">{notice}</p>}
-    {data.profile ? <PlayerIdentity profile={data.profile} /> : onboarding ??
+    {onboarding ??
       <Card><p className="text-sm text-white/75">Esta cuenta pertenece al equipo del torneo.</p></Card>}
   </div>;
   if (!t) return <>
@@ -412,7 +441,7 @@ function TournamentDesk({ db, user, firstTournament, registrationRequested, prof
   const resultCategories = preferred ? [preferred, ...data.categories.filter(item => item.id !== preferred.id)] : data.categories;
   const disabled = busy || loading;
   const modules: ModuleItem[] = [
-    { id: 'panel', label: 'Panel', visible: true },
+    { id: 'panel', label: userId ? 'Panel' : 'Resumen', visible: true },
     { id: 'parejas', label: data.profile && !data.roles.length ? 'Mis inscripciones' : 'Parejas', visible: !!canSeePairs },
     { id: 'cuadros', label: 'Cuadros', visible: data.roles.some(role => DRAW_ROLES.includes(role)) },
     { id: 'partidos', label: 'Partidos', visible: true },

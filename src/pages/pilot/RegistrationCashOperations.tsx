@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { Banknote, Download, RefreshCw } from 'lucide-react';
+import { Banknote, Check, Download, RefreshCw } from 'lucide-react';
 import { METHOD_CURRENCY, type Method } from '../../engine/payments';
 import { downloadText, normDoc, toCsv } from '../../lib/util';
 import { Card, Chip, Field, Stat } from '../../ui/kit';
@@ -39,6 +39,12 @@ const money = (minor: number, currency = 'USD') => `${currency === 'VES' ? 'Bs.'
   minimumFractionDigits: 2, maximumFractionDigits: 2,
 })}`;
 const textOf = (error: unknown) => error instanceof Error ? error.message : 'No se pudo completar la operación.';
+
+function PaidBadge() {
+  return <Chip tone="ok" className="inline-flex items-center gap-1.5">
+    <Check size={15} strokeWidth={3} aria-hidden="true" /> Pagado
+  </Chip>;
+}
 
 async function loadPairs(db: SupabaseClient, tournament: string, canSearchDocument: boolean, signal: AbortSignal) {
   const pairs: Pair[] = [];
@@ -127,7 +133,8 @@ export function RegistrationCashOperations({
           <option value="">Todas</option>{[...titles].map(([id,title]) => <option key={id} value={id}>{title}</option>)}
         </select></Field>
         <Field label="Estado de inscripción"><select className="input" value={state} onChange={event => {setState(event.target.value);setLimit(24);}}>
-          <option value="">Todos</option>{Object.entries(REG_LABEL).map(([id,label]) => <option key={id} value={id}>{label}</option>)}
+          <option value="">Todos</option>{Object.entries(REG_LABEL).map(([id,label]) =>
+            <option key={id} value={id}>{cash && id==='PAGADA' ? 'Pagado' : label}</option>)}
         </select></Field>
       </div>
     </Card>
@@ -147,7 +154,7 @@ export function RegistrationCashOperations({
       {rows.slice(0,limit).map(pair => <Card key={pair.id} className="min-w-0 space-y-3 !p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-sm text-white/65">{titles.get(pair.category_id)} · <span className="font-mono">{pair.code}</span></p>
-          <Chip tone={REG_TONE[pair.status]}>{REG_LABEL[pair.status]}</Chip>
+          {cash && pair.status==='PAGADA' ? <PaidBadge /> : <Chip tone={REG_TONE[pair.status]}>{REG_LABEL[pair.status]}</Chip>}
         </div>
         <p className="break-words font-semibold">{pairName(pair) || 'Integrantes pendientes'}</p>
         {pair.seed !== null && !cash && <p className="text-sm text-white/65">Cabeza de serie {pair.seed}</p>}
@@ -209,8 +216,13 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
   const disabled = busy || loading || !!loadError;
   const balance = ledger?.charges.reduce((sum,c) => sum+c.balance_usd_cents,0) ?? 0;
   const currency = METHOD_CURRENCY[method];
+  const requiresReference = REFERENCE.has(method);
+  const isCash = !requiresReference;
   const minor = parseMinor(amount);
   const approx = currency==='USD' ? minor : rate ? Math.round(minor*1_000_000/rate) : 0;
+  const cleanRef = requiresReference ? reference.trim() : '';
+  const validPayment = Number.isSafeInteger(minor) && minor > 0 && minor <= 1_000_000_000_000
+    && approx > 0 && approx <= balance && !!payer && (!requiresReference || !!cleanRef);
   const date = new Intl.DateTimeFormat('es-VE',{timeZone,dateStyle:'short',timeStyle:'short'});
 
   async function act(rpc: string, params: Record<string,unknown>, success: string) {
@@ -236,13 +248,12 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
   }
   async function report(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!canPost || !ACTIVE.has(pair.status) || !payer || approx<=0 || approx>balance) return;
-    const cleanRef=reference.trim();
+    if (!canPost || !ACTIVE.has(pair.status) || !validPayment || disabled || lock.current) return;
     const signature=JSON.stringify([payer,method,minor,cleanRef]);
     if (attempt.current?.signature!==signature) attempt.current={signature,id:crypto.randomUUID()};
     if (await act('courts_report_pair_payment',{
       p_registration:pairId,p_payer:payer,p_method:method,p_amount:minor,p_reference:cleanRef || null,p_request:attempt.current.id,p_expected_rate:currency==='VES' ? rate : null,
-    },'Pago reportado. El saldo se acredita al confirmar.')) {
+    },isCash ? 'Efectivo registrado y acreditado al saldo de la pareja.' : 'Pago reportado. El saldo se acredita al confirmar.')) {
       setAmount('');
       setReference('');
       attempt.current=undefined;
@@ -265,8 +276,13 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
   return <section ref={panel} tabIndex={-1} className="scroll-mt-28">
     <Card className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <div><h3 className="h-display text-lg">{pairName(pair) || pair.code}</h3>
-          <p className="text-sm text-white/65">{title} · {pair.code} · {REG_LABEL[pair.status]}</p></div>
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="h-display min-w-0 break-words text-lg">{pairName(pair) || pair.code}</h3>
+            {pair.status==='PAGADA' && <PaidBadge />}
+          </div>
+          <p className="text-sm text-white/65">{title} · {pair.code}{pair.status!=='PAGADA' && ` · ${REG_LABEL[pair.status]}`}</p>
+        </div>
         <button type="button" className="btn-ghost btn-sm" onClick={close} disabled={busy}>Cerrar cuenta</button>
       </div>
       {loading && <p role="status" className="text-white/65">Actualizando cuenta…</p>}
@@ -288,7 +304,7 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
           <button type="submit" className="btn-ghost btn-sm" disabled={disabled || !validInitialCharge}>Crear cargo</button>
         </form>}
         {canPost && ACTIVE.has(pair.status) && balance>0 && <form onSubmit={report} className="space-y-3 rounded-xl border border-white/10 p-3">
-          <h4 className="font-semibold">Reportar un pago</h4>
+          <h4 className="font-semibold">Registrar un pago</h4>
           <fieldset disabled={disabled} className="grid gap-3 sm:grid-cols-2">
             <Field label="Pagador"><select className="input" required value={payer} onChange={event => setPayer(event.target.value)}>
               <option value="">Seleccionar</option>{members(pair).map(person => <option key={person.id} value={person.id}>{personName(person)}</option>)}
@@ -297,11 +313,15 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
               {METHODS.map(item => <option key={item} value={item}>{METHOD_LABEL[item]}</option>)}
             </select></Field>
             <Field label={`Monto en ${currency==='VES'?'bolívares':'USD'}`}><input className="input" inputMode="decimal" required value={amount} onChange={event => setAmount(event.target.value)} /></Field>
-            <Field label="Referencia"><input className="input" maxLength={80} required={REFERENCE.has(method)} value={reference} onChange={event => setReference(event.target.value)} /></Field>
+            {requiresReference && <Field label="Referencia"><input className="input" maxLength={80} required
+              value={reference} onChange={event => setReference(event.target.value)} /></Field>}
           </fieldset>
           {currency==='VES' && <p className="text-sm text-white/65">{rate ? `Tasa ${(rate/1_000_000).toLocaleString('es-VE')} Bs./USD · Equivalente estimado ${money(approx)}` : 'Falta configurar una tasa vigente de bolívares.'}</p>}
           {approx>balance && <p className="text-sm text-warn">El importe supera el saldo de la pareja.</p>}
-          <button type="submit" className="btn-lime btn-sm" disabled={disabled || !payer || approx<=0 || approx>balance}>Reportar pago</button>
+          {isCash && <p className="text-sm text-white/75">El efectivo se acredita de inmediato al saldo de la pareja.</p>}
+          <button type="submit" className="btn-lime btn-sm min-h-11 w-full sm:w-auto" disabled={disabled || !validPayment}>
+            {isCash ? 'Registrar efectivo' : 'Reportar pago'}
+          </button>
         </form>}
         <div className="space-y-2">
           <h4 className="font-semibold">Pagos de pareja</h4>

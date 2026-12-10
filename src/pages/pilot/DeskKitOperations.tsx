@@ -13,12 +13,17 @@ interface Entry { id: string; category_id: string; code: string; status: RegStat
 interface Registration extends Entry { registration_players: { players: Player | null }[] }
 interface Participant extends Player { entries: Entry[] }
 interface Arrival { id: string; player_id: string; at: string }
-interface Delivery { id: string; player_id: string; at: string; reversed_at: string | null }
+interface Delivery {
+  id: string; player_id: string; at: string; reversed_at: string | null;
+  shirt_size?: string | null; note?: string | null;
+}
 interface DeskData {
   players: Participant[]; arrivals: Map<string, string>; deliveries: Delivery[];
   received: Map<string, Delivery>;
 }
 const PAGE = 100;
+const SHIRT_SIZES = ['XXS', 'XS', 'S', 'M', 'L', 'XL', '2XL', '3XL', '4XL'];
+const KIT_NOTE_LIMIT = 240;
 const ACTIVE = new Set<RegStatus>(['CONFIRMADA_SIN_PAGO', 'PAGO_PARCIAL', 'PAGADA']);
 const RULE_LABEL: Record<KitRule, string> = {
   SOLO_CHECKIN: 'Llegada registrada',
@@ -44,12 +49,13 @@ async function pages<T>(request: (from: number, to: number) => PromiseLike<{ dat
 
 async function load(db: SupabaseClient, tournament: string, mode: Mode, signal: AbortSignal): Promise<DeskData> {
   const playerFields = mode === 'mesa' ? 'id,code,first_name,last_name,doc_id,phone' : 'id,code,first_name,last_name';
+  const deliveryFields = mode === 'kits' ? 'id,player_id,at,reversed_at,shirt_size,note' : 'id,player_id,at,reversed_at';
   const [registrations, arrivals, deliveries] = await Promise.all([
     pages((from, to) => db.from('registrations').select(`id,category_id,code,status,registration_players(players(${playerFields}))`, { count: 'exact' })
       .eq('tournament_id', tournament).order('id').range(from, to).abortSignal(signal).returns<Registration[]>(), signal),
     pages((from, to) => db.from('check_ins').select('id,player_id,at', { count: 'exact' })
       .eq('tournament_id', tournament).order('id').range(from, to).abortSignal(signal).returns<Arrival[]>(), signal),
-    pages((from, to) => db.from('kit_deliveries').select('id,player_id,at,reversed_at', { count: 'exact' })
+    pages((from, to) => db.from('kit_deliveries').select(deliveryFields, { count: 'exact' })
       .eq('tournament_id', tournament).order('id').range(from, to).abortSignal(signal).returns<Delivery[]>(), signal),
   ]);
   const roster = new Map<string, Participant>();
@@ -86,6 +92,8 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
   const [limit, setLimit] = useState(24);
   const [historyLimit, setHistoryLimit] = useState(20);
   const [selected, setSelected] = useState('');
+  const [shirtSize, setShirtSize] = useState('');
+  const [kitNote, setKitNote] = useState('');
   const [camera, setCamera] = useState(false);
   const [pending, setPending] = useState(false);
   const inFlight = useRef(false);
@@ -113,6 +121,7 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
   const arrivedCount = active.filter(person => data?.arrivals.has(person.id)).length;
   const ModuleIcon = kit ? Gift : UserSquare2;
   const player = players.find(item => item.id === selected);
+  const selectedDelivery = player ? data?.received.get(player.id) : undefined;
   const byId = new Map(players.map(item => [item.id, item]));
   const term = fold(query.trim());
   const exactCode = term.replace(/^rayocero:/, '');
@@ -135,19 +144,25 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
       || (!!telephone && normPhone(person.phone) === telephone);
   });
 
+  function selectPlayer(id: string) {
+    setSelected(id);
+    setShirtSize('');
+    setKitNote('');
+    setNotice(undefined);
+  }
+
   function lookupCode(raw: string) {
     const code = raw.trim().toLowerCase().replace(/^rayocero:/, '');
     const exact = players.filter(p => p.code.toLowerCase() === code);
     if (exact.length === 1 && exact[0]) {
-      setSelected(exact[0].id);
+      selectPlayer(exact[0].id);
       setQuery('');
-      setNotice(undefined);
     } else {
       setQuery(raw);
       setFilter('all');
       setCategory('');
       setLimit(24);
-      setSelected('');
+      selectPlayer('');
       if (/^rayocero:/i.test(raw.trim())) {
         setNotice({error:true,message:'Este QR no corresponde a un jugador inscrito en este torneo. Busca por nombre o código.'});
       } else {
@@ -187,16 +202,20 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
   }
 
   async function save(person: Participant) {
-    if (!data || disabled || inFlight.current || !eligibleEntry(person)) return;
+    if (!data || disabled || inFlight.current || !eligibleEntry(person) || (kit && kitNote.trim().length > KIT_NOTE_LIMIT)) return;
     if (kit ? (!data.arrivals.has(person.id) || data.received.has(person.id)) : data.arrivals.has(person.id)) return;
     inFlight.current = true;
     setPending(true);
     setNotice(undefined);
     try {
-      const { data: recorded, error } = await db.rpc(kit ? 'rpc_deliver_kit' : 'courts_pilot_check_in', {
-        p_tournament: tournament, p_player: person.id,
-      });
-      if (error) throw new Error(error.message);
+      const playerParams = { p_tournament: tournament, p_player: person.id };
+      const { data: recorded, error } = kit
+        ? await db.rpc('courts_deliver_kit_details', {
+          ...playerParams, p_shirt_size: shirtSize || null, p_note: kitNote.trim(),
+        })
+        : await db.rpc('courts_pilot_check_in', playerParams);
+      if (error) throw new Error(kit && (error.code === 'PGRST202' || error.code === '42883')
+        ? 'Aplica la migración 024 para guardar el detalle del kit.' : error.message);
       setNotice({ error: false, message: kit ? `Kit entregado a ${name(person)}.` :
         recorded === false ? 'La llegada ya estaba registrada.' : `Llegada registrada para ${name(person)}.` });
     } catch (error) {
@@ -280,13 +299,13 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
         {list.slice(0, limit).map(person => <div key={person.id} className="glass min-w-0 space-y-3 px-4 py-4">
           <button type="button"
             className="flex min-h-11 w-full min-w-0 flex-wrap items-center justify-between gap-2 text-left hover:text-lime"
-            onClick={() => { setSelected(person.id); setNotice(undefined); }}>
+            onClick={() => selectPlayer(person.id)}>
             <span className="min-w-0 break-words font-semibold">{name(person)}</span>
             <PlayerState player={person} data={data} kit={kit} />
           </button>
           <p className="text-xs text-white/65">{[...new Set(person.entries.map(entry=>titles.get(entry.category_id) ?? 'Categoría'))].join(' · ')}</p>
           {kit && data.arrivals.has(person.id) && !data.received.has(person.id) && eligibleEntry(person) &&
-            <button type="button" className="btn-ghost btn-sm min-h-11 w-full sm:w-auto" onClick={() => { setSelected(person.id); setNotice(undefined); }}>
+            <button type="button" className="btn-ghost btn-sm min-h-11 w-full sm:w-auto" onClick={() => selectPlayer(person.id)}>
               <Gift size={14} aria-hidden="true" /> Revisar entrega
             </button>}
           {!kit && eligibleEntry(person) && !data.arrivals.has(person.id) &&
@@ -302,7 +321,10 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
         <ul className="divide-y divide-white/10">
           {data.deliveries.slice(0, historyLimit).map(delivery => <li key={delivery.id}
             className="flex flex-col gap-2 py-3 text-sm sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-            <span className="min-w-0 break-words">{byId.has(delivery.player_id) ? name(byId.get(delivery.player_id)!) : 'Jugador de registro anterior'}</span>
+            <div className="min-w-0 max-w-full space-y-1">
+              <p className="break-words font-semibold">{byId.has(delivery.player_id) ? name(byId.get(delivery.player_id)!) : 'Jugador de registro anterior'}</p>
+              <DeliveryDetails delivery={delivery} />
+            </div>
             <div className="flex flex-wrap items-center gap-2">
               <time className="text-white/65" dateTime={delivery.at}>{date.format(new Date(delivery.at))}</time>
               <Chip tone={delivery.reversed_at ? 'mute' : 'ok'}>{delivery.reversed_at ? 'Revertida' : 'Entregado'}</Chip>
@@ -314,7 +336,7 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
         {data.deliveries.length > historyLimit && <button type="button" className="btn-ghost btn-sm" onClick={() => setHistoryLimit(value => value + 20)}>Ver más entregas</button>}
       </Card>}
     </>}
-    <Modal open={!!player && !camera} title={player ? name(player) : 'Jugador'} onClose={() => { if (!pending) setSelected(''); }}>
+    <Modal open={!!player && !camera} title={player ? name(player) : 'Jugador'} onClose={() => { if (!pending) selectPlayer(''); }}>
       {data && player && <div className="space-y-4">
         <div className="flex flex-wrap items-center gap-2">
           <PlayerState player={player} data={data} kit={kit} />
@@ -327,18 +349,35 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
             {titles.get(entry.category_id) ?? 'Categoría'} · {REG_LABEL[entry.status]}
           </li>)}
         </ul>
-        {kit && !data.received.has(player.id) && <>
+        {kit && selectedDelivery && <div className="rounded-xl border border-white/15 bg-white/5 p-3">
+          <h3 className="mb-2 font-semibold">Detalle de entrega</h3>
+          <DeliveryDetails delivery={selectedDelivery} />
+        </div>}
+        {kit && !selectedDelivery && <>
           {!data.arrivals.has(player.id) && <p className="text-sm text-warn">Pendiente de registrar llegada.</p>}
           {rule !== 'SOLO_CHECKIN' && <p className="text-sm text-white/65">Supabase verifica el pago de acuerdo con la regla del torneo al registrar la entrega.</p>}
+          <fieldset disabled={disabled || !eligibleEntry(player) || !data.arrivals.has(player.id)}
+            className="min-w-0 space-y-3 rounded-xl border border-white/15 bg-white/5 p-3">
+            <Field label="Talla de la franela">
+              <select className="input min-h-11" value={shirtSize} onChange={event => setShirtSize(event.target.value)}>
+                <option value="">Sin registrar</option>
+                {SHIRT_SIZES.map(size => <option value={size} key={size}>{size}</option>)}
+              </select>
+            </Field>
+            <Field label="Concepto o descripción" hint="Opcional · hasta 240 caracteres.">
+              <textarea className="input min-h-20 resize-y" maxLength={KIT_NOTE_LIMIT} rows={3}
+                placeholder="Ej. Franela y bolso entregados" value={kitNote} onChange={event => setKitNote(event.target.value)} />
+            </Field>
+          </fieldset>
         </>}
         {feedback}
-        <button type="button" className="btn-lime min-h-11 w-full sm:w-auto" onClick={() => void save(player)}
+        {(!kit || !selectedDelivery) && <button type="button" className="btn-lime min-h-11 w-full sm:w-auto" onClick={() => void save(player)}
           disabled={disabled || !eligibleEntry(player) || (kit
-            ? !data.arrivals.has(player.id) || data.received.has(player.id)
+            ? !data.arrivals.has(player.id) || kitNote.trim().length > KIT_NOTE_LIMIT
             : data.arrivals.has(player.id))}>
           {kit ? <Gift size={15} aria-hidden="true" /> : <Check size={15} aria-hidden="true" />}
           {pending ? 'Guardando…' : kit ? 'Entregar kit' : 'Registrar llegada'}
-        </button>
+        </button>}
       </div>}
     </Modal>
     <Modal open={!!reversing} title="Revertir entrega" onClose={() => { if (!pending) setReversing(undefined); }}>
@@ -357,6 +396,17 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
       {camera && <CameraScan onCode={code => { lookupCode(code); setCamera(false); }} />}
     </Modal>
   </div>;
+}
+
+function DeliveryDetails({ delivery }: { delivery: Delivery }) {
+  return <dl className="min-w-0 space-y-1 text-sm text-white/75">
+    <div className="flex flex-wrap gap-x-2"><dt>Talla de la franela</dt>
+      <dd className="font-semibold text-white">{delivery.shirt_size ?? 'Sin registrar'}</dd></div>
+    {delivery.note?.trim() && <div>
+      <dt>Concepto o descripción</dt>
+      <dd className="whitespace-pre-wrap [overflow-wrap:anywhere] text-white">{delivery.note}</dd>
+    </div>}
+  </dl>;
 }
 
 function PlayerState({ player, data, kit }: { player: Participant; data: DeskData; kit: boolean }) {
