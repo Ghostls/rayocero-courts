@@ -1,7 +1,7 @@
 /* RAYOCERO COURTS — Service Worker (app shell + lectura offline).
  * Estrategia: network-first para navegación, stale-while-revalidate para estáticos.
  * Las ESCRITURAS nunca se cachean: la cola offline vive en la app (idempotency keys). */
-const CACHE = 'rayocero-shell-v1';
+const CACHE = 'rayocero-shell-v2';
 const SHELL = ['/', '/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (e) => {

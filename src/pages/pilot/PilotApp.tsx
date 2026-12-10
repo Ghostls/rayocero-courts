@@ -1,29 +1,49 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { Session, SupabaseClient, User } from '@supabase/supabase-js';
 import { QRCodeSVG } from 'qrcode.react';
-import { Card, Field, Logo } from '../../ui/kit';
+import { Link, useHref, useLocation, useNavigate } from 'react-router-dom';
+import { motion } from 'framer-motion';
+import { ArrowUpRight, CalendarDays, ClipboardList, Copy, Gift, LayoutDashboard, ListChecks, LogOut, Shuffle, Swords, Tv, UserRound, UserSquare2, Wallet } from 'lucide-react';
+import { Card, Chip, Field, Logo, Modal } from '../../ui/kit';
+import { cx, normDoc } from '../../lib/util';
 import { ROLE_LABEL } from '../../lib/rbac';
-import { REG_LABEL, TSTATUS_LABEL } from '../admin/labels';
+import { TSTATUS_LABEL } from '../admin/labels';
 import { ResultsDisplay } from './ResultsDisplay';
-import { DrawDisplay, MatchCard, type Match, type Draw } from './MatchDisplay';
-import type { RegStatus, Role, TStatus } from '../../types';
+import { DrawDisplay, type Draw } from './MatchDisplay';
+import { MatchOperations } from './MatchOperations';
+import { DeskKitOperations } from './DeskKitOperations';
+import { RegistrationCashOperations } from './RegistrationCashOperations';
+import { TournamentManagement } from './TournamentManagement';
+import { LiveDashboard } from './LiveDashboard';
+import PublicLanding, { registrationOpen, usePublicDiscipline } from './PublicLanding';
+import type { Role, TStatus } from '../../types';
 
 const TOURNAMENT = 'FVP1-VALENCIA-2026';
 const DRAW_ROLES: Role[] = ['SUPERADMIN', 'DIRECTOR', 'ARBITRO_PRINCIPAL', 'ARBITRO_PADEL', 'ARBITRO_BT'];
 const DESK_ROLES: Role[] = ['SUPERADMIN', 'DIRECTOR', 'MESA_TECNICA'];
-const PUB_FIELDS = 'id,tournament_id,category_id,sport,number,round_name,status,mstatus,court_id,starts_at,sets';
-const ERROR_NO_ACCOUNT = 'Esta cuenta todavía no tiene un rol asignado para Valencia.';
-interface EventRow { id: string; name: string; venue: string; status: TStatus; tz: string; start_date: string; end_date: string }
+const ERROR_NO_ACCOUNT = 'Esta cuenta todavía no tiene un rol asignado para este torneo.';
+interface EventRow { id: string; code: string; name: string; venue: string; status: TStatus; schedule_published: boolean; reg_open_at: string | null; reg_close_at: string | null; contact_phone: string | null; tz: string; start_date: string; end_date: string; kit_rule: 'SOLO_CHECKIN' | 'CHECKIN_Y_ALGUN_PAGO' | 'CHECKIN_Y_PAGO_TOTAL' }
 interface CategoryRow { id: string; name: string; xporty_event_id: number | null; min_age: number | null; max_age: number | null }
 interface Membership { role: Role; tournament_id: string | null }
 interface Profile { id: string; first_name: string; last_name: string; code: string }
-interface Member { player_id: string; players: Profile | null }
-interface Pair { id: string; code: string; category_id: string; status: RegStatus; registration_players: Member[] }
-interface PlayDay { day: string; opens: string; closes: string }
 type Module = 'panel' | 'parejas' | 'cuadros' | 'partidos' | 'resultados' | 'horarios' | 'mesa' | 'kits' | 'caja';
+interface ModuleItem { id: Module; label: string; visible: boolean }
+interface SignedInIdentity { userId: string; roleLabel: string }
+
+const MODULE_ICONS = {
+  panel: LayoutDashboard,
+  parejas: ClipboardList,
+  cuadros: Shuffle,
+  partidos: Swords,
+  resultados: ListChecks,
+  horarios: CalendarDays,
+  mesa: UserSquare2,
+  kits: Gift,
+  caja: Wallet,
+} satisfies Record<Module, typeof LayoutDashboard>;
 interface PilotData {
-  tournament: EventRow | null; categories: CategoryRow[]; roles: Role[]; profile: Profile | null;
-  pairs: Pair[]; checkins: Set<string>; deliveries: Set<string>; matches: Match[]; courts: Map<string, string>; draws: Draw[]; days: PlayDay[]; matchError: string;
+  tournament: EventRow | null; managed: EventRow[]; canCreate: boolean; isStaff: boolean; categories: CategoryRow[]; roles: Role[]; profile: Profile | null;
+  courts: Map<string, string>; draws: Draw[];
   charges: { id: string; concept: string; amount_usd_cents: number }[];
   payments: { id: string; method: string; usd_equiv_cents: number; status: string }[];
 }
@@ -33,77 +53,50 @@ function read<T>(result: Result<T>): T | null {
   return result.data;
 }
 
-async function load(db: SupabaseClient, userId: string | null, offset: number, categoryId: string, module: Module): Promise<PilotData> {
+async function load(db: SupabaseClient, userId: string | null, module: Module, selectedId: string): Promise<PilotData> {
+  const fields = 'id,code,name,venue,status,schedule_published,tz,start_date,end_date,kit_rule,reg_open_at,reg_close_at,contact_phone';
+  const eventQuery = db.from('tournaments').select(fields).eq('demo', false);
   const [eventResult, rolesResult, profileResult] = await Promise.all([
-    db.from('tournaments').select('id,name,venue,status,tz,start_date,end_date').eq('code', TOURNAMENT).maybeSingle<EventRow>(),
+    (selectedId ? eventQuery.eq('id',selectedId) : eventQuery.eq('code',TOURNAMENT)).maybeSingle<EventRow>(),
     userId ? db.from('staff_members').select('role,tournament_id').eq('auth_user_id', userId).returns<Membership[]>() : null,
     userId ? db.from('players').select('id,first_name,last_name,code').eq('auth_user_id', userId).maybeSingle<Profile>() : null,
   ]);
 
-  const tournament = read(eventResult);
+  const defaultTournament = read(eventResult);
   const profile = profileResult ? read(profileResult) : null;
-  const roles = (rolesResult ? read(rolesResult) ?? [] : [])
+  const memberships = rolesResult ? read(rolesResult) ?? [] : [];
+  const manager = memberships.filter(row => row.role==='SUPERADMIN' || (row.role==='DIRECTOR' && row.tournament_id!==null));
+  const canCreate = manager.some(row => row.role==='SUPERADMIN' && row.tournament_id===null);
+  let managed: EventRow[] = [];
+  if (manager.length) {
+    const query=db.from('tournaments').select(fields).eq('demo',false).order('start_date',{ascending:false}).order('id');
+    const managedIds=manager.flatMap(row => row.tournament_id ? [row.tournament_id] : []);
+    const scope=manager.some(row => row.tournament_id===null) ? query : query.in('id',managedIds);
+    managed=read(await scope.returns<EventRow[]>()) ?? [];
+  }
+  const tournament = managed.find(row => row.id===selectedId) ?? defaultTournament ?? managed[0] ?? null;
+  const roles = memberships
     .filter(row => row.tournament_id === null || row.tournament_id === tournament?.id)
     .map(row => row.role);
-  const matchesEnabled = roles.some(role => [...DRAW_ROLES, 'RESULTADOS'].includes(role));
-  const pairsEnabled = roles.some(role => [...DESK_ROLES, 'CAJERO', 'KITS'].includes(role)) || !!profile;
-  const kitsEnabled = roles.some(role => ['SUPERADMIN', 'DIRECTOR', 'MESA_TECNICA', 'KITS'].includes(role)) || !!profile;
   const cashEnabled = roles.some(role => ['SUPERADMIN', 'DIRECTOR', 'CAJERO'].includes(role)) || !!profile;
-  const result: PilotData = { tournament, profile, roles: [...new Set(roles)], categories: [], pairs: [], checkins: new Set(), deliveries: new Set(), matches: [], courts: new Map(), draws: [], days: [], matchError: '', charges: [], payments: [] };
+  const result: PilotData = { tournament, managed, canCreate, isStaff: memberships.length>0, profile, roles: [...new Set(roles)], categories: [], courts: new Map(), draws: [], charges: [], payments: [] };
   if (!tournament) return result;
   const id = tournament.id;
-  const pairsQuery = db.from('registrations')
-    .select('id,code,category_id,status,registration_players(player_id,players(id,first_name,last_name,code))')
-    .eq('tournament_id', id);
-  if (categoryId) pairsQuery.eq('category_id', categoryId);
-  const matchQuery = db.from('matches').select(PUB_FIELDS).eq('tournament_id', id).neq('status', 'BYE').neq('mstatus', 'CANCELADO');
-  if (module === 'horarios') matchQuery.not('starts_at', 'is', null);
-  if (categoryId) matchQuery.eq('category_id', categoryId);
-  const [categories, pairs, matches, courts, charges, payments, draws, days] = await Promise.all([
+  const [categories, courts, charges, payments, draws] = await Promise.all([
     db.from('categories').select('id,name,xporty_event_id,min_age,max_age').eq('tournament_id', id).order('priority').returns<CategoryRow[]>(),
-    pairsEnabled && ['parejas','mesa','kits'].includes(module) ? pairsQuery.order('created_at', { ascending: false }).order('id').range(offset, offset + 49).returns<Pair[]>() : null,
-    (!userId || matchesEnabled || profile) && (module === 'partidos' || module === 'horarios')
-      ? matchQuery.order(module === 'horarios' ? 'starts_at' : 'number').order('id').range(offset, offset + 49).returns<Match[]>() : null,
     db.from('courts').select('id,name').eq('tournament_id', id).returns<{id: string; name: string}[]>(),
     cashEnabled && module === 'caja' ? db.from('charges').select('id,concept,amount_usd_cents').eq('tournament_id', id).order('created_at', {ascending: false}).limit(50).returns<PilotData['charges']>() : null,
     cashEnabled && module === 'caja' ? db.from('payments').select('id,method,usd_equiv_cents,status').eq('tournament_id', id).order('created_at', {ascending: false}).limit(50).returns<PilotData['payments']>() : null,
     module === 'cuadros' && roles.some(role => DRAW_ROLES.includes(role))
       ? db.from('draws').select('id,category_id,phase,size,byes,version,categories!inner(tournament_id)')
         .eq('categories.tournament_id', id).eq('active', true).order('category_id').order('phase').returns<Draw[]>() : null,
-    module === 'horarios'
-      ? db.from('tournament_days').select('day,opens,closes').eq('tournament_id', id).order('day').returns<PlayDay[]>() : null,
   ]);
   result.categories = read(categories) ?? [];
-  result.pairs = pairs ? read(pairs) ?? [] : [];
-  result.matches = matches ? read(matches) ?? [] : [];
-  if (matchesEnabled && result.matches.length) {
-    const presentation = await db.rpc('courts_match_display', {
-      p_tournament: id, p_ids: result.matches.map(match => match.id),
-    });
-    if (presentation.error) {
-      result.matchError = presentation.error.message.includes('courts_match_display')
-        ? 'Aplica la migración 010 para mostrar los nombres de las parejas.' : presentation.error.message;
-    } else {
-      const byId = new Map(((presentation.data ?? []) as Match[]).map(match => [match.id, match]));
-      result.matches = result.matches.map(match => byId.get(match.id) ?? match);
-    }
-  }
   result.courts = new Map((read(courts) ?? []).map(row => [row.id, row.name]));
   result.charges = charges ? read(charges) ?? [] : [];
   result.payments = payments ? read(payments) ?? [] : [];
   result.draws = draws ? read(draws) ?? [] : [];
-  result.days = days ? read(days) ?? [] : [];
 
-  const ids = [...new Set(result.pairs.flatMap(pair => pair.registration_players.map(row => row.player_id)))];
-  if (kitsEnabled && ids.length) {
-    type PlayerId = { player_id: string };
-    const [attendance, kits] = await Promise.all([
-      db.from('check_ins').select('player_id').eq('tournament_id', id).in('player_id', ids).returns<PlayerId[]>(),
-      db.from('kit_deliveries').select('player_id').eq('tournament_id', id).in('player_id', ids).is('reversed_at', null).returns<PlayerId[]>(),
-    ]);
-    result.checkins = new Set((read(attendance) ?? []).map(row => row.player_id));
-    result.deliveries = new Set((read(kits) ?? []).map(row => row.player_id));
-  }
   return result;
 }
 
@@ -111,17 +104,92 @@ function message(error: unknown) {
   return error instanceof Error ? error.message : 'No se pudo completar la operación.';
 }
 
+function FloatingNav({ items, current, busy, onSelect }: {
+  items: ModuleItem[]; current: Module; busy: boolean; onSelect: (id: Module) => void;
+}) {
+  const bar = useRef<HTMLDivElement>(null);
+  const active = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const container = bar.current;
+    const button = active.current;
+    if (!container || !button) return;
+
+    const bounds = container.getBoundingClientRect();
+    const item = button.getBoundingClientRect();
+    if (item.left < bounds.left || item.right > bounds.right) {
+      container.scrollLeft += item.left - bounds.left - (bounds.width - item.width) / 2;
+    }
+  }, [current]);
+
+  return (
+    <nav aria-label="Módulos de Valencia" className="no-print fixed inset-x-0 bottom-[max(1rem,env(safe-area-inset-bottom))] z-40 flex justify-center px-3">
+      <motion.div ref={bar} initial={{ y: 40, opacity: 0 }} animate={{ y: 0, opacity: 1 }}
+        className="glass-strong flex max-w-full items-center gap-1 overflow-x-auto rounded-full p-1.5 shadow-2xl shadow-black/60">
+        {items.filter(item => item.visible).map(item => {
+          const Icon = MODULE_ICONS[item.id];
+          const isActive = item.id === current;
+          return (
+            <button key={item.id} ref={isActive ? active : undefined} type="button" aria-label={item.label}
+              aria-current={isActive ? 'page' : undefined} disabled={busy} onClick={() => onSelect(item.id)}
+              className={cx('flex shrink-0 items-center gap-2 rounded-full px-3.5 py-2.5 text-xs font-semibold transition focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-lime',
+                isActive ? 'bg-lime text-ink' : 'text-white/60 hover:bg-white/5 hover:text-paper', busy && 'opacity-60')}>
+              <Icon size={16} aria-hidden="true" />
+              <span className={isActive ? 'inline' : 'hidden lg:inline'}>{item.label}</span>
+            </button>
+          );
+        })}
+      </motion.div>
+    </nav>
+  );
+}
+
+interface PilotScreen {
+  view: 'event' | 'profile' | 'login' | 'signup';
+  publicEvent?: { id: string; registration: boolean };
+  authDestination?: 'event' | 'profile';
+}
+
 export default function PilotApp({ db }: { db: SupabaseClient }) {
   const [session, setSession] = useState<Session | null | undefined>();
+  const [identity, setIdentity] = useState<SignedInIdentity | null>(null);
+  const roleLabel = identity?.userId === session?.user.id ? identity?.roleLabel : undefined;
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
-  const [view, setView] = useState<'event' | 'login' | 'signup'>('event');
+  const location = useLocation();
+  const go = useNavigate();
+  const discipline = usePublicDiscipline();
+  const screen = location.state as PilotScreen | null;
+  const requestedView = screen?.view ?? 'home';
+  const publicEvent = screen?.publicEvent;
+  const needsAccount = requestedView === 'profile' || (requestedView === 'event' && !publicEvent);
+  const view = session === null && needsAccount ? 'login' : requestedView;
+  const authDestination = screen?.authDestination ?? (requestedView === 'profile' ? 'profile' : 'event');
+  const welcome = view === 'home' && !discipline;
+  const main = useRef<HTMLElement>(null);
+  const previousLocation = useRef(location.key);
   const [notice, setNotice] = useState('');
 
-  function navigate(next: typeof view) {
+  // Al volver con el navegador, se recupera también la pantalla que abrió el torneo.
+  function enter(next: PilotScreen, replace = false) {
     setError('');
     setNotice('');
-    setView(next);
+    go(location.pathname, { state: next, replace });
+  }
+
+  useEffect(() => {
+    if (previousLocation.current === location.key) return;
+    previousLocation.current = location.key;
+    main.current?.focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  }, [location.key]);
+
+  function openProfile() {
+    enter(session ? { view: 'profile' } : { view: 'login', authDestination: 'profile' });
+  }
+
+  function openPanel() {
+    enter(session ? { view: 'event' } : { view: 'login', authDestination: 'event' });
   }
 
   useEffect(() => {
@@ -148,12 +216,12 @@ export default function PilotApp({ db }: { db: SupabaseClient }) {
           },
         });
         if (error) throw error;
-        setView(data.session ? 'event' : 'login');
+        enter({ view: data.session ? authDestination : 'login', authDestination }, true);
         if (!data.session) setNotice('Revisa tu correo para confirmar el registro. Si ya tienes cuenta, inicia sesión.');
       } else {
         const { error } = await db.auth.signInWithPassword({ email, password });
         if (error) throw error;
-        setView('event');
+        enter({ view: authDestination }, true);
       }
     } catch (error) {
       setError(message(error));
@@ -170,29 +238,46 @@ export default function PilotApp({ db }: { db: SupabaseClient }) {
     try {
       const { error } = await db.auth.signOut({ scope: 'local' });
       if (error) throw error;
-      navigate('event');
+      setNotice('');
+      go('/', { replace: true });
     } catch (error) { setError(message(error)); }
     finally { setPending(false); }
   }
 
+  function openTournament(id: string, registration: boolean) {
+    enter({ view: 'event', publicEvent: { id, registration } });
+  }
+
   return (
-    <div className="min-h-screen">
-      <header className="sticky top-0 z-30 border-b border-white/10 bg-ink/90 backdrop-blur">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-3">
-          <Logo />
-          {session !== undefined && (session
-            ? <button className="btn-ghost btn-sm" disabled={pending} onClick={() => void signOut()}>Cerrar sesión</button>
-            : <div className="flex flex-wrap justify-end gap-2">
-              {view !== 'event' && <button className="btn-ghost btn-sm" disabled={pending} onClick={() => navigate('event')}>Ver torneo</button>}
-              {view !== 'login' && <button className="btn-ghost btn-sm" disabled={pending} onClick={() => navigate('login')}>Iniciar sesión</button>}
-              {view !== 'signup' && <button className="btn-lime btn-sm" disabled={pending} onClick={() => navigate('signup')}>Crear cuenta</button>}
-            </div>)}
+    <div className={cx("relative min-h-screen", welcome ? "rc-welcome-shell rc-public-shell" : view==='event' ? "pb-28" : "rc-public-shell pb-8")}>
+      <header className="no-print sticky top-0 z-30 border-b border-white/5 bg-ink/70 backdrop-blur-xl">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-4 py-3">
+          <button type="button" aria-label="Inicio de Rayocero Courts" disabled={pending} onClick={() => { setError(''); setNotice(''); go('/'); }}><Logo /></button>
+          {welcome && <h1 className="rc-welcome-title">Elige tu disciplina</h1>}
+          {!welcome && session !== undefined && <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5 sm:gap-2">
+            {session && roleLabel && view==='event' && <Chip tone="info" className="hidden lg:inline-flex">{roleLabel}</Chip>}
+            {view !== 'home' && !pending && <Link className="btn-ghost btn-sm" to={discipline ? location.pathname : '/'}>
+              {discipline ? `Volver a ${discipline.name}` : 'Disciplinas'}
+            </Link>}
+            {session ? <>
+              {view!=='event' && <button type="button" className="btn-ghost btn-sm" disabled={pending} onClick={openPanel}>Panel</button>}
+              {view!=='profile' && <button type="button" className="btn-ghost btn-sm" aria-label="Mi perfil" disabled={pending} onClick={openProfile}>
+                <UserRound size={15} aria-hidden="true" /><span className="hidden sm:inline">Mi perfil</span>
+              </button>}
+              <button type="button" className="btn-ghost btn-sm shrink-0" aria-label="Cerrar sesión" disabled={pending} onClick={() => void signOut()}>
+                <LogOut size={14} aria-hidden="true" /><span className="hidden sm:inline">Cerrar sesión</span>
+              </button>
+            </> : <>
+              {view!=='login' && <button type="button" className="btn-ghost btn-sm" disabled={pending} onClick={openPanel}>Iniciar sesión</button>}
+              {view!=='signup' && <button type="button" className="btn-lime btn-sm" disabled={pending} onClick={() => enter({ view: 'signup', authDestination: 'profile' })}>Crear cuenta</button>}
+            </>}
+          </div>}
         </div>
       </header>
-      <main className="mx-auto max-w-6xl space-y-5 px-4 py-6">
+      <main ref={main} tabIndex={-1} className={welcome ? "rc-welcome-main" : "mx-auto max-w-7xl space-y-5 px-4 py-6 focus:outline-none"}>
         {error && <p role="alert" className="text-bad">{error}</p>}
         {notice && <p className="text-lime" role="status">{notice}</p>}
-        {session === undefined ? <p role="status">Comprobando sesión…</p> : view !== 'event' && !session ? (
+        {view==='home' ? <PublicLanding db={db} onProfile={openProfile} onTournament={openTournament} /> : session === undefined ? <p role="status">Comprobando sesión…</p> : (view==='login' || view==='signup') && !session ? (
           <Card className="mx-auto max-w-md space-y-4">
             <h1 className="h-display text-2xl">{view === 'signup' ? 'Crear cuenta de jugador' : 'Iniciar sesión'}</h1>
             <form key={view} className="space-y-4" onSubmit={authenticate}>
@@ -207,34 +292,51 @@ export default function PilotApp({ db }: { db: SupabaseClient }) {
               </fieldset>
             </form>
           </Card>
-        ) : <TournamentDesk key={session?.user.id ?? 'public'} db={db} user={session?.user ?? null} />}
+        ) : <TournamentDesk key={`${session?.user.id ?? 'public'}:${view}:${publicEvent?.id ?? 'default'}`}
+          db={db} user={session?.user ?? null} firstTournament={view==='event' ? publicEvent?.id : undefined}
+          registrationRequested={view==='event' && !!publicEvent?.registration} profileOnly={view==='profile'}
+          onIdentity={setIdentity} onTournament={openTournament} onProfile={openProfile} />}
       </main>
     </div>
   );
 }
 
-function TournamentDesk({ db, user }: { db: SupabaseClient; user: User | null }) {
+function TournamentDesk({ db, user, firstTournament, registrationRequested, profileOnly, onIdentity, onTournament, onProfile }: {
+  db: SupabaseClient; user: User | null; firstTournament?: string; registrationRequested: boolean; profileOnly: boolean;
+  onIdentity: (identity: SignedInIdentity | null) => void;
+  onTournament: (id: string, registration: boolean) => void;
+  onProfile: () => void;
+}) {
   const userId = user?.id ?? null;
   const [data, setData] = useState<PilotData | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [module, setModule] = useState<Module>('panel');
-  const [offset, setOffset] = useState(0);
-  const [categoryId, setCategoryId] = useState('');
   const [revision, setRevision] = useState(0);
+  const [selectedTournament, setSelectedTournament] = useState(firstTournament ?? '');
+  const [management, setManagement] = useState<'create'|'edit'>();
+  const [managementBusy, setManagementBusy] = useState(false);
+  const [resultCategory, setResultCategory] = useState('');
+  const [cashPair, setCashPair] = useState('');
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
+  const roleLabel = data?.roles.map(role => ROLE_LABEL[role]).join(' · ')
+    || (data?.profile ? ROLE_LABEL.JUGADOR : '');
+
+  useEffect(() => {
+    onIdentity(userId && roleLabel ? { userId, roleLabel } : null);
+  }, [onIdentity, userId, roleLabel]);
 
   useEffect(() => {
     let active = true;
     setLoading(true);
     setError('');
-    void load(db, userId, offset, categoryId, module)
+    void load(db,userId,module,selectedTournament)
       .then(next => { if (active) setData(next); })
       .catch(error => { if (active) { setData(null); setError(message(error)); } })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [db, offset, categoryId, module, revision, userId]);
+  }, [db,module,revision,userId,selectedTournament]);
 
   async function act(name: string, params: Record<string, unknown>, success: (result: unknown) => string): Promise<boolean> {
     setBusy(true);
@@ -256,62 +358,86 @@ function TournamentDesk({ db, user }: { db: SupabaseClient; user: User | null })
     {error && <><p role="alert" className="text-bad">{error}</p><button className="btn-ghost" onClick={() => setRevision(value => value + 1)}>Reintentar</button></>}
   </div>;
   const t = data.tournament;
-  const needsProfile = user && !data.roles.length && !data.profile;
+  const canEdit = !!t && t.status!=='ARCHIVADO' && data.managed.some(row => row.id===t.id);
+  const canManage = data.managed.length>0 || data.canCreate;
+  const closeManagement = () => { if (!managementBusy) setManagement(undefined); };
+  function chooseTournament(id: string) {
+    setSelectedTournament(id);
+    setResultCategory('');
+    setCashPair('');
+    setModule('panel');
+    setLoading(true);
+    setData(null);
+  }
+  const managerDialog = <Modal open={!!management} title={management==='create'?'Crear torneo':'Editar torneo'} onClose={closeManagement} wide>
+    {(management==='create' && data.canCreate || management==='edit' && t && canEdit) &&
+      <TournamentManagement key={management==='edit'?t?.id:'new'} db={db} tournament={management==='edit'?t?.id:undefined}
+        onClose={closeManagement} onBusy={setManagementBusy} onSaved={id => {
+          setManagement(undefined);
+          setNotice(management==='create'?'Torneo creado en borrador.':'Configuración guardada.');
+          if (management==='create') chooseTournament(id);
+          setRevision(value => value+1);
+        }} />}
+  </Modal>;
+  const needsProfile = user && !data.isStaff && !data.profile;
   const onboarding = needsProfile ? <PlayerProfileForm user={user} disabled={busy || loading}
     create={(first, last) => act('courts_create_player_profile', { p_first_name: first, p_last_name: last }, () => 'Perfil de jugador creado.')} /> : null;
+  if (profileOnly) return <div className="mx-auto max-w-xl space-y-4">
+    <h1 className="h-display text-3xl">Mi perfil</h1>
+    {error && <p role="alert" className="text-bad">{error}</p>}
+    {notice && <p role="status" className="text-lime">{notice}</p>}
+    {data.profile ? <PlayerIdentity profile={data.profile} /> : onboarding ??
+      <Card><p className="text-sm text-white/75">Esta cuenta pertenece al equipo del torneo.</p></Card>}
+  </div>;
   if (!t) return <>
     {error && <p className="text-bad" role="alert">{error}</p>}
     {notice && <p className="text-lime" role="status">{notice}</p>}
     {onboarding}
     {data.profile && <PlayerIdentity profile={data.profile} />}
-    <Card><h1 className="h-display text-xl">Valencia</h1><p className="mt-2 text-white/70">{userId && !data.profile && !onboarding ? ERROR_NO_ACCOUNT : 'El torneo todavía no está publicado.'}</p></Card>
+    {data.isStaff ? <Card><h1 className="h-display text-xl">Rayocero Courts</h1><p className="mt-2 text-white/70">{ERROR_NO_ACCOUNT}</p></Card>
+      : <PublicLanding db={db} onTournament={onTournament} onProfile={onProfile} catalogOnly />}
+    {data.canCreate && <button type="button" className="btn-lime" onClick={() => setManagement('create')}>Crear torneo</button>}
+    {managerDialog}
   </>;
   const canDesk = data.roles.some(role => DESK_ROLES.includes(role));
   const canKit = data.roles.some(role => ['SUPERADMIN', 'DIRECTOR', 'KITS'].includes(role));
   const canSeePairs = canDesk || canKit || data.roles.includes('CAJERO') || data.profile;
-  const canSeeCash = data.roles.some(role => ['SUPERADMIN','DIRECTOR','CAJERO'].includes(role)) || data.profile;
-  const canSeeMatches = !userId || data.profile || data.roles.some(role => ['SUPERADMIN','DIRECTOR','ARBITRO_PRINCIPAL','ARBITRO_PADEL','ARBITRO_BT','RESULTADOS'].includes(role));
+  const cashStaff = data.roles.some(role => ['SUPERADMIN','DIRECTOR','CAJERO'].includes(role));
+  const canSeeCash = cashStaff || data.profile;
+  const canOperateCash = cashStaff && !['FINALIZADO','ARCHIVADO'].includes(t.status);
+  const canSeeSchedule = (t.status !== 'BORRADOR' && t.schedule_published)
+    || data.roles.some(role => [...DRAW_ROLES, 'MESA_TECNICA', 'RESULTADOS'].includes(role));
   const titles = new Map(data.categories.map(row => [row.id, row.name]));
+  const preferred = data.categories.find(item => item.id === resultCategory);
+  const resultCategories = preferred ? [preferred, ...data.categories.filter(item => item.id !== preferred.id)] : data.categories;
   const disabled = busy || loading;
-  const modules: { id: Module; label: string; visible: boolean }[] = [
+  const modules: ModuleItem[] = [
     { id: 'panel', label: 'Panel', visible: true },
     { id: 'parejas', label: data.profile && !data.roles.length ? 'Mis inscripciones' : 'Parejas', visible: !!canSeePairs },
     { id: 'cuadros', label: 'Cuadros', visible: data.roles.some(role => DRAW_ROLES.includes(role)) },
-    { id: 'partidos', label: 'Partidos', visible: !!canSeeMatches },
+    { id: 'partidos', label: 'Partidos', visible: true },
     { id: 'resultados', label: 'Resultados', visible: data.roles.some(role => [...DRAW_ROLES,'RESULTADOS'].includes(role)) },
-    { id: 'horarios', label: 'Horarios', visible: !!canSeeMatches },
+    { id: 'horarios', label: 'Horarios', visible: true },
     { id: 'mesa', label: 'Mesa técnica', visible: canDesk },
     { id: 'kits', label: 'Kits', visible: canKit },
     { id: 'caja', label: 'Caja', visible: !!canSeeCash },
   ];
 
-  function openModule(next: Module) {
+  const dashboardDestinations = (['horarios','partidos','mesa','caja','kits'] as const)
+    .filter(id => modules.some(item => item.id===id && item.visible));
+
+  function openModule(next: Module, preferred = '') {
     if (next === module) return;
+    setResultCategory(next === 'resultados' ? preferred : '');
+    setCashPair(next === 'caja' ? preferred : '');
     setLoading(true);
     setNotice('');
-    setOffset(0);
-    setCategoryId('');
     setModule(next);
   }
 
-  const categoryFilter = <Field label="Filtrar por categoría">
-    <select className="input" value={categoryId} disabled={disabled} onChange={event => {
-      setLoading(true);
-      setCategoryId(event.target.value);
-      setOffset(0);
-    }}>
-      <option value="">Todas las categorías</option>
-      {data.categories.map(category => <option key={category.id} value={category.id}>{category.name}</option>)}
-    </select>
-  </Field>;
-  const pagination = (length: number) => <div className="flex gap-3">
-    {offset > 0 && <button className="btn-ghost btn-sm" disabled={disabled} onClick={() => setOffset(offset - 50)}>Anterior</button>}
-    {length === 50 && <button className="btn-ghost btn-sm" disabled={disabled} onClick={() => setOffset(offset + 50)}>Siguiente</button>}
-  </div>;
-
   return <>
     <section className="space-y-2">
-      <p className="label">{data.roles.map(role => ROLE_LABEL[role]).join(' · ') || (data.profile ? ROLE_LABEL.JUGADOR : ROLE_LABEL.PUBLICO)}</p>
+      <p className="label">{roleLabel || ROLE_LABEL.PUBLICO}</p>
       <h1 className="h-display text-2xl sm:text-4xl">{t.name}</h1>
       <p className="text-white/70">{t.venue} · {TSTATUS_LABEL[t.status]}</p>
       {userId && !data.roles.length && !data.profile && <p className="text-white/70">Completa tu perfil para entrar como jugador.</p>}
@@ -319,59 +445,58 @@ function TournamentDesk({ db, user }: { db: SupabaseClient; user: User | null })
     </section>
     {notice && <p className="text-lime" role="status">{notice}</p>}
     {error && <p className="text-bad" role="alert">{error}</p>}
-    <nav aria-label="Módulos de Valencia" className="sticky top-16 z-20 flex gap-1 overflow-x-auto rounded-2xl border border-white/10 bg-ink/95 p-2">
-      {modules.filter(item => item.visible).map(item => <button key={item.id} type="button"
-        aria-current={module === item.id ? 'page' : undefined}
-        className={`shrink-0 ${module === item.id ? 'btn-lime' : 'btn-ghost'} btn-sm`}
-        disabled={busy} onClick={() => openModule(item.id)}>{item.label}</button>)}
-    </nav>
     {loading && <p role="status" className="text-sm text-white/60">Cargando módulo…</p>}
+    {module === 'panel' && canManage && <Card className="space-y-3">
+      <h2 className="h-display text-base">Gestión de torneos</h2>
+      {data.managed.length > 0 && <Field label="Torneo activo">
+        <select className="input" value={t.id} disabled={disabled} onChange={event => {
+          setNotice('');
+          chooseTournament(event.target.value);
+        }}>
+          {!data.managed.some(row => row.id===t.id) && <option value={t.id}>{t.name}</option>}
+          {data.managed.map(row => <option key={row.id} value={row.id}>{row.name} · {TSTATUS_LABEL[row.status]}</option>)}
+        </select>
+      </Field>}
+      <div className="flex flex-wrap gap-2">
+        {data.canCreate && <button type="button" className="btn-lime btn-sm" disabled={disabled} onClick={() => setManagement('create')}>Crear torneo</button>}
+        {canEdit && <button type="button" className="btn-ghost btn-sm" disabled={disabled} onClick={() => setManagement('edit')}>Editar torneo</button>}
+      </div>
+    </Card>}
+    {module === 'panel' && data.managed.some(event => event.id === t.id) &&
+      <TVShareCard key={`tv-${t.id}`} tournament={t} db={db} onPublished={() => setRevision(value => value+1)} />}
+    {managerDialog}
+    {module==='panel' && (registrationRequested || registrationOpen(t)) &&
+      <PublicRegistration tournament={t} categories={data.categories} />}
+    {module === 'panel' && <Card className="space-y-3">
+      <h2 className="h-display text-lg">Partidos y horarios</h2>
+      {canSeeSchedule ? <div className="flex flex-wrap gap-2">
+        <button type="button" className="btn-ghost btn-sm" onClick={() => openModule('partidos')}>Ver partidos</button>
+        <button type="button" className="btn-lime btn-sm" onClick={() => openModule('horarios')}>Ver horarios</button>
+      </div> : <p className="text-sm text-white/70">La organización todavía no ha publicado el calendario.</p>}
+    </Card>}
     {module === 'panel' && onboarding}
     {module === 'panel' && data.profile && <PlayerIdentity profile={data.profile} />}
     {module === 'parejas' && canDesk && <PairForm categories={data.categories} disabled={disabled} save={(category, players) => act(
-      'courts_pilot_register_pair', { p_tournament: t.id, p_category: category, p_players: players }, code => `Pareja inscrita · ${code}`,
-    ).then(saved => { if (saved) { setOffset(0); setCategoryId(category); } return saved; })} />}
-    {canSeePairs && ['parejas','mesa','kits'].includes(module) && <Card className="space-y-4">
-      <h2 className="h-display text-xl">{modules.find(item => item.id === module)?.label}</h2>
-      {categoryFilter}
-      {data.pairs.length === 0 && <p className="text-white/60">Aún no hay inscripciones en esta página.</p>}
-      <ul className="space-y-3">{data.pairs.map(pair => (
-        <li key={pair.id} className="rounded-xl border border-white/10 p-3">
-          <p className="font-semibold">{titles.get(pair.category_id)} · {pair.code}</p>
-          <p className="text-sm text-white/60">{REG_LABEL[pair.status]}</p>
-          <ul className="mt-2 space-y-2">{pair.registration_players.map(member => member.players && (
-            <li key={member.player_id} className="flex flex-wrap items-center gap-2">
-              <span className="text-sm">{member.players.first_name} {member.players.last_name}</span>
-              {module === 'mesa' && canDesk && <button className="btn-ghost btn-sm" disabled={disabled || data.checkins.has(member.player_id) || !['CONFIRMADA_SIN_PAGO','PAGO_PARCIAL','PAGADA'].includes(pair.status)}
-                onClick={() => void act('courts_pilot_check_in', { p_tournament: t.id, p_player: member.player_id }, result => result ? 'Llegada registrada.' : 'La llegada ya estaba registrada.')}>
-                {data.checkins.has(member.player_id) ? 'Ya llegó' : 'Registrar llegada'}
-              </button>}
-              {module === 'kits' && canKit && <button className="btn-ghost btn-sm" disabled={disabled || !data.checkins.has(member.player_id) || data.deliveries.has(member.player_id)}
-                onClick={() => void act('rpc_deliver_kit', { p_tournament: t.id, p_player: member.player_id }, () => 'Kit entregado.')}>{data.deliveries.has(member.player_id) ? 'Kit entregado' : 'Entregar kit'}</button>}
-            </li>
-          ))}</ul>
-        </li>
-      ))}</ul>
-      {pagination(data.pairs.length)}
-    </Card>}
+      'courts_pilot_register_pair', { p_tournament: t.id, p_category: category, p_players: players }, code => `Inscripción registrada · ${code}`,
+    )} />}
+    {module === 'parejas' && canSeePairs && <RegistrationCashOperations key="parejas" db={db} mode="parejas"
+      tournament={t.id} timeZone={t.tz} titles={titles} revision={revision} canPost={false} canConfirm={false}
+      canSearchDocument={canDesk || cashStaff} openCash={cashStaff ? pairId => openModule('caja',pairId) : undefined} />}
+    {((module === 'mesa' && canDesk) || (module === 'kits' && canKit)) &&
+      <DeskKitOperations key={module} db={db} mode={module} tournament={t.id} timeZone={t.tz} rule={t.kit_rule}
+        titles={titles} revision={revision} canManageStock={data.roles.some(role => role==='SUPERADMIN' || role==='DIRECTOR')} />}
     {module === 'cuadros' && !loading && modules.some(item => item.id === 'cuadros' && item.visible) &&
       <DrawDisplay db={db} tournamentId={t.id} draws={data.draws} titles={titles} courts={data.courts} timeZone={t.tz} revision={revision} />}
     {module === 'resultados' && !loading && modules.some(item => item.id === 'resultados' && item.visible) &&
-      <ResultsDisplay db={db} tournamentId={t.id} categories={data.categories} courts={data.courts}
+      <ResultsDisplay db={db} tournamentId={t.id} categories={resultCategories} courts={data.courts}
         timeZone={t.tz} roles={data.roles} revision={revision} />}
-    {canSeeMatches && (module === 'partidos' || module === 'horarios') && <Card className="space-y-3">
-      <h2 className="h-display text-xl">{module === 'horarios' ? 'Horarios y canchas' : 'Partidos y marcadores'}</h2>
-      {categoryFilter}
-      {module === 'horarios' && data.days.length > 0 && <ul className="flex flex-wrap gap-3">
-        {data.days.map(day => <li key={day.day} className="rounded-xl border border-white/10 p-2 text-sm">{day.day} · {day.opens.slice(0,5)}–{day.closes.slice(0,5)}</li>)}
-      </ul>}
-      {!data.matches.length && !loading && <p className="text-white/60">{module === 'horarios' ? 'Todavía no hay partidos con horario en Supabase.' : 'Aún no hay partidos para esta selección.'}</p>}
-      {data.matchError && <p role="alert" className="text-sm text-warn">{data.matchError}</p>}
-      <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{data.matches.map(match => <li key={match.id}>
-        <MatchCard match={match} courts={data.courts} timeZone={t.tz} category={titles.get(match.category_id)} />
-      </li>)}</ul>
-      {pagination(data.matches.length)}
-    </Card>}
+    {(module === 'partidos' || module === 'horarios') && (canSeeSchedule
+      ? <MatchOperations key={module} mode={module} db={db} tournament={t} titles={titles} roles={data.roles}
+          revision={revision} onResults={category => openModule('resultados', category)} />
+      : <Card><p className="text-white/70">La organización todavía no ha publicado el calendario.</p></Card>)}
+    {module === 'caja' && cashStaff && <RegistrationCashOperations key="caja" db={db} mode="caja"
+      tournament={t.id} timeZone={t.tz} titles={titles} revision={revision} preferredPair={cashPair}
+      canPost={canOperateCash} canConfirm={canOperateCash} canCreateCharge={canOperateCash && data.roles.includes('SUPERADMIN')} canSearchDocument />}
     {module === 'caja' && canSeeCash && <Card className="space-y-3">
       <h2 className="h-display text-xl">Cargos y pagos recientes</h2>
       {!(data.charges.length || data.payments.length) && <p className="text-white/60">Todavía no hay movimientos visibles para esta cuenta.</p>}
@@ -380,19 +505,115 @@ function TournamentDesk({ db, user }: { db: SupabaseClient; user: User | null })
         {data.payments.map(payment => <li key={payment.id}>{payment.method.replaceAll('_',' ')} · USD {(payment.usd_equiv_cents / 100).toFixed(2)} · {payment.status}</li>)}
       </ul>
     </Card>}
+    {module === 'panel' && data.roles.some(role => [...DRAW_ROLES,'MESA_TECNICA','RESULTADOS','CAJERO','KITS'].includes(role)) &&
+      <LiveDashboard key={`dashboard-${t.id}`} db={db} tournament={t} revision={revision} destinations={dashboardDestinations}
+        canRegisterPayment={canOperateCash} open={openModule} />}
     {module === 'panel' && <Card className="space-y-3">
       <h2 className="h-display text-xl">Categorías</h2>
       <p className="text-sm text-white/65">{data.categories.length} categorías · {data.courts.size} canchas</p>
       <ul className="grid gap-2 sm:grid-cols-2">{data.categories.map(category => <li key={category.id} className="text-sm text-white/80">{category.name}</li>)}</ul>
     </Card>}
+    <FloatingNav items={modules} current={module} busy={busy} onSelect={openModule} />
   </>;
+}
+
+function TVShareCard({ tournament, db, onPublished }: {
+  tournament: EventRow; db: SupabaseClient; onPublished: () => void;
+}) {
+  const href = useHref(`/tv/${encodeURIComponent(tournament.code)}`);
+  const url = new URL(href, window.location.href).href;
+  const [feedback, setFeedback] = useState('');
+  const [publishing, setPublishing] = useState(false);
+  const [publishError, setPublishError] = useState('');
+  const linkInput = useRef<HTMLInputElement>(null);
+  const available = tournament.schedule_published && !['BORRADOR', 'ARCHIVADO'].includes(tournament.status);
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+
+  async function publishSchedule() {
+    if (publishing) return;
+    setPublishing(true);
+    setPublishError('');
+    try {
+      const { error } = await db.rpc('courts_publish_schedule',{p_tournament:tournament.id});
+      if (error) throw new Error(error.code === 'PGRST202' || error.code === '42883'
+        ? 'Aplica la migración 021 en Supabase para habilitar la publicación.' : error.message);
+      setFeedback('Agenda publicada. El enlace de Rayocero TV ya está disponible.');
+      onPublished();
+    } catch (error) {
+      setPublishError(message(error));
+    } finally {
+      setPublishing(false);
+    }
+  }
+
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(url);
+      setFeedback('Enlace copiado. Compártelo con el equipo que opera la TV.');
+    } catch {
+      linkInput.current?.focus();
+      linkInput.current?.select();
+      setFeedback('Enlace seleccionado. Cópialo con Ctrl+C o desde el menú del navegador.');
+    }
+  }
+
+  return <Card className="space-y-3 border-lime/25">
+    <h2 className="h-display flex items-center gap-2 text-lg"><Tv size={20} className="text-lime" aria-hidden="true" /> Rayocero TV</h2>
+    {available ? <>
+      <Field label="Enlace para Smart TV">
+        <input ref={linkInput} className="input font-mono text-sm" value={url} readOnly
+          onFocus={event => event.currentTarget.select()} />
+      </Field>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="btn-lime btn-sm" onClick={() => void copyLink()}><Copy size={15} aria-hidden="true" /> Copiar enlace</button>
+        <a className="btn-ghost btn-sm" href={url} target="_blank" rel="noopener noreferrer">
+          Abrir Rayocero TV <ArrowUpRight size={14} aria-hidden="true" />
+        </a>
+      </div>
+      {local && <p className="text-sm text-warn">Este enlace de prueba abre en este equipo. Para la TV, copia el enlace desde el panel desplegado.</p>}
+    </> : tournament.status === 'ARCHIVADO' ? <p className="text-sm text-white/70">El torneo está archivado.</p> : <>
+      <p className="text-sm text-white/70">Publica la agenda para que los partidos y resultados se puedan consultar en Rayocero TV.
+        {tournament.status === 'BORRADOR' && ' Al publicar, el torneo pasará a Programado.'}</p>
+      <button type="button" className="btn-lime btn-sm" disabled={publishing} onClick={() => void publishSchedule()}>
+        {publishing ? 'Publicando…' : 'Publicar agenda'}
+      </button>
+    </>}
+    {feedback && <p role="status" className="text-sm text-white/75">{feedback}</p>}
+    {publishError && <p role="alert" className="text-sm text-bad">{publishError}</p>}
+  </Card>;
+}
+
+function PublicRegistration({ tournament, categories }: { tournament: EventRow; categories: CategoryRow[] }) {
+  const isOpen = registrationOpen(tournament);
+  const entries = tournament.code===TOURNAMENT
+    ? categories.filter(category => Number.isSafeInteger(category.xporty_event_id) && (category.xporty_event_id ?? 0)>0) : [];
+  const tel = tournament.contact_phone?.replace(/[^+0-9]/g,'');
+  return <Card className="space-y-3">
+    <h2 className="h-display text-lg">Inscripción al torneo</h2>
+    {!isOpen ? <p className="text-sm text-white/70">Las inscripciones de este torneo están cerradas.</p> : entries.length ?
+      <ul className="grid gap-2 sm:grid-cols-2">
+        {entries.map(category => <li key={category.id}>
+          <a className="btn-ghost btn-sm flex w-full justify-between text-left"
+            href={`https://www.xporty.com/tournaments/9914000-fvp1-rayocero-apec-inter-padel-valencia/registration/request?e_id=${category.xporty_event_id}`}
+            target="_blank" rel="noopener noreferrer">{category.name} <ArrowUpRight size={14} aria-hidden="true" /></a>
+        </li>)}
+      </ul> : <p className="text-sm text-white/75">Para inscribirte, consulta con la organización
+        {tel && /^\+?\d{6,15}$/.test(tel) ? <> al <a className="font-semibold text-lime" href={`tel:${tel}`}>{tournament.contact_phone}</a>.</> : ' en la sede.'}
+      </p>}
+  </Card>;
 }
 
 function PlayerIdentity({ profile }: { profile: Profile }) {
   return <Card className="space-y-3">
     <h2 className="h-display text-xl">{profile.first_name} {profile.last_name}</h2>
     <p className="label">{ROLE_LABEL.JUGADOR}</p>
-    <div className="inline-block rounded-xl bg-paper p-2"><QRCodeSVG value={`RAYOCERO:${profile.code}`} title="QR de jugador" /></div>
+    <div className="inline-block overflow-hidden rounded-lg bg-white align-top">
+      <QRCodeSVG value={`RAYOCERO:${profile.code}`} size={208} marginSize={4} level="Q" title="QR para Mesa Técnica" />
+    </div>
+    <p className="text-sm text-white/75">Muestra este QR en Mesa Técnica para registrar tu llegada al torneo en el que estás inscrito.</p>
+    <Field label="Código de jugador">
+      <input className="input max-w-xs font-mono" value={profile.code} readOnly onFocus={event => event.currentTarget.select()} />
+    </Field>
   </Card>;
 }
 
@@ -422,6 +643,7 @@ function PlayerProfileForm({ user, disabled, create }: {
 
 function PairForm({ categories, disabled, save }: { categories: CategoryRow[]; disabled: boolean; save: (category: string, players: unknown[]) => Promise<boolean> }) {
   const [category, setCategory] = useState('');
+  const [validation, setValidation] = useState('');
   const rules = categories.find(row => row.id === category);
   const master = rules?.xporty_event_id === 10081450;
   const needBirth = !!rules && (rules.min_age !== null || rules.max_age !== null || master);
@@ -436,6 +658,11 @@ function PairForm({ categories, disabled, save }: { categories: CategoryRow[]; d
         birth_date: value('birth') || null, gender: value('gender'),
         verified_level: value('level') ? Number(value('level')) : null };
     });
+    if (normDoc(players[0]?.doc_id) === normDoc(players[1]?.doc_id)) {
+      setValidation('Los integrantes deben tener documentos distintos.');
+      return;
+    }
+    setValidation('');
     if (await save(category, players)) {
       formElement.reset();
       setCategory('');
@@ -463,6 +690,7 @@ function PairForm({ categories, disabled, save }: { categories: CategoryRow[]; d
             <option value="">Selecciona</option><option value="5">Quinta</option><option value="6">Sexta</option>
           </select></Field>}
         </fieldset>)}</div>
+        {validation && <p role="alert" className="text-sm text-bad">{validation}</p>}
         <button className="btn-lime" disabled={disabled || !category}>Guardar pareja</button>
       </form>
     </details>

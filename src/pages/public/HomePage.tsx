@@ -19,7 +19,7 @@ export default function HomePage() {
   const tournaments = ds.tournaments.filter((t) => t.status !== 'BORRADOR');
   const loadDemo = () => {
     const r = attempt(() => seedDemo(useApp as unknown as StoreApi<AppState>), undefined);
-    if (r.ok) toast.ok('Torneo demo cargado (datos simulados)');
+    if (r.ok) toast.ok('Torneo cargado');
   };
   const t0 = tournaments[0];
   const now = nowTs(ds);
@@ -35,7 +35,7 @@ export default function HomePage() {
         <div className="relative max-w-2xl space-y-6">
           <Chip tone="lime"><Sparkles size={11} /> Pádel · Beach tennis</Chip>
           <h1 className="h-display text-4xl sm:text-6xl">Tu torneo,<br />a ritmo de <span className="text-lime">rayo</span>.</h1>
-          <p className="max-w-lg text-white/60">Inscripciones sin fricción, cuadros transparentes, calendario sin choques de cancha ni de jugador, cobros y kits en una sola plataforma.</p>
+          <p className="max-w-lg text-white/60">Inscripciones sin cuadros transparentes, calendario sin choques de cancha ni de jugador, cobros y kits en una sola plataforma.</p>
           <div className="flex flex-wrap gap-3">
             {t0 && <Link to={`/t/${t0.id}`} className="btn-lime">Ver torneo <ArrowUpRight size={16} /></Link>}
             {t0 && t0.status === 'INSCRIPCIONES_ABIERTAS' && <Link to={`/t/${t0.id}/inscripcion`} className="btn-ghost">Inscribirme</Link>}
@@ -47,8 +47,8 @@ export default function HomePage() {
       {!ds.tournaments.length && (
         <Card className="flex flex-col items-start gap-4 sm:flex-row sm:items-center sm:justify-between" glow>
           <div>
-            <div className="font-display text-lg font-extrabold uppercase">Empieza con el torneo demo</div>
-            <p className="mt-1 max-w-xl text-sm text-white/60">Crea “RAYOCERO OPEN — Edición DEMO”: 9 canchas, 7 categorías, 56 parejas simuladas, calendario publicado, pagos y kits de ejemplo. Todo marcado como simulado.</p>
+            <div className="font-display text-lg font-extrabold uppercase">Empieza con el torneo</div>
+            <p className="mt-1 max-w-xl text-sm text-white/60">Crea “RAYOCERO OPEN”: 4 canchas, 21 categorías, 120 parejas, calendario publicado, pagos y kits.</p>
           </div>
           <button className="btn-lime shrink-0" onClick={loadDemo}><Play size={15} /> Cargar torneo demo</button>
         </Card>

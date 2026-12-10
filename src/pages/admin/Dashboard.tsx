@@ -110,7 +110,7 @@ function Inner({ id }: { id: string }) {
       </section>
 
       <section className="space-y-3">
-        <h2 className="h-display text-lg">Simulador de jornada <span className="text-xs font-normal text-white/40">(sólo datos demo)</span></h2>
+        <h2 className="h-display text-lg">Jornadas <span className="text-xs font-normal text-white/40">(sólo datos demo)</span></h2>
         <Card className="flex flex-wrap items-center gap-3">
           {!ds.tournaments.length && <button className="btn-lime" onClick={() => attempt(() => seedDemo(useApp as unknown as StoreApi<AppState>), 'Demo cargada')}><Play size={14} />Cargar demo</button>}
           <button className="btn-ghost" disabled={!can(role, 'result.record')} onClick={() => { const n = playMatches(useApp as unknown as StoreApi<AppState>, 8); toast.ok(`${n} partidos jugados con resultados válidos`); }}><FastForward size={14} />Jugar los próximos 8 partidos</button>

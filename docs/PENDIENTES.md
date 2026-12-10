@@ -2,8 +2,8 @@
 
 | Tema | Estado |
 |---|---|
-| UI ↔ Supabase | **No conectada.** La UI usa almacén local (DEMO). SQL/RPC probados en PG16 (`supabase/tests/behavior.sql`). |
-| Autenticación / OTP | **No implementada.** El rol de la UI es un simulador; en producción debe venir de Supabase Auth + RLS. |
+| UI ↔ Supabase | Piloto Valencia conectado a categorías, parejas, llegadas y kits. Lectura de caja, calendario y marcadores. Pendientes la operación de caja y resultados, configuración y sorteo. |
+| Autenticación | El piloto usa Supabase Auth con correo y contraseña. La demo local conserva el simulador. |
 | WhatsApp Business | Edge Functions escritas, **no probadas contra Meta**. Requieren token, phone id, plantillas aprobadas y webhook configurado. |
 | Pago Móvil / QR / NFC | Conciliación manual con referencia única. **Sin validación bancaria ni lectura NFC reales** (requiere convenio/API del banco y hardware). |
 | Reglas FIP/ITF | Rulesets configurables sembrados en `006_seed_rulesets.sql`; **verificar contra el reglamento vigente** antes de usar en competencia. |

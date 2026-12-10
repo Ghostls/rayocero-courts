@@ -4,7 +4,7 @@ import { Link, useParams } from 'react-router-dom';
 import { ChevronLeft, ChevronRight, Maximize, Pause, Play, Tv } from 'lucide-react';
 import { standings, type RRResult } from '../../engine/roundrobin';
 import { validateMatch, type Ruleset, type SetScore } from '../../engine/scoring';
-import { dateKey, fmtDateLong } from '../../lib/time';
+import { dateKey, fmtDateLong, fmtTime12 } from '../../lib/time';
 import { Logo } from '../../ui/kit';
 import { OfficialResultCard, readOfficialResults, type OfficialResult } from './OfficialResults';
 import './RayoceroTV.css';
@@ -18,25 +18,35 @@ interface Game {
 }
 interface Category { id: string; name: string; rules: Ruleset }
 interface Feed { name: string; tz: string; as_of: string; categories: Category[]; matches: Game[]; official?: OfficialResult[] }
-interface Board { id: string; title: string; subtitle: string; games?: Game[]; official?: OfficialResult[]; table?: ReturnType<typeof standings>; names?: Map<string, string> }
+interface Board {
+  id: string; title: string; subtitle: string; duration: number;
+  games?: Game[]; official?: OfficialResult[]; upcoming?: boolean;
+  table?: ReturnType<typeof standings>; names?: Map<string, string>;
+}
 
 const LIVE = new Set(['EN_CANCHA','EN_CURSO']);
 const ENDED = new Set(['FINALIZADO','VALIDADO','WALKOVER','RETIRADO']);
-const sponsorFiles = import.meta.glob<string>('../../assets/sponsors/recurso-*.{webp,png,jpg,jpeg,svg}', {
+const RESULT_DURATION = 5_000;
+const UPCOMING_DURATION = 7_000;
+const DEFAULT_DURATION = 12_000;
+const VALKYRON_RESOURCE = 2;
+const LAST_SPONSOR_RESOURCE = 23;
+const TV_LOGO_RESOURCE = 24;
+
+const tvResourceFiles = import.meta.glob<string>('../../assets/sponsors/recurso-*.{webp,png,jpg,jpeg,svg}', {
   eager: true, query: '?url', import: 'default',
 });
-const sponsorAssets = new Map<number, string>();
-for (const [path, url] of Object.entries(sponsorFiles).sort(([a], [b]) => a.localeCompare(b))) {
+const tvResources = new Map<number, string>();
+for (const [path, url] of Object.entries(tvResourceFiles).sort(([a], [b]) => a.localeCompare(b))) {
   const number = Number(path.match(/\/recurso-([1-9]\d*)\./)?.[1]);
-  if (number <= 23 && !sponsorAssets.has(number)) sponsorAssets.set(number, url);
+  if (number <= TV_LOGO_RESOURCE && !tvResources.has(number)) tvResources.set(number, url);
 }
 
 function chunks<T>(rows: T[], size: number) {
   return Array.from({ length: Math.ceil(rows.length / size) }, (_,index) => rows.slice(index*size,(index+1)*size));
 }
 
-const VALKYRON_RESOURCE = 2;
-const sponsorPages = chunks(Array.from({ length: 23 }, (_, index) => index + 1)
+const sponsorPages = chunks(Array.from({ length: LAST_SPONSOR_RESOURCE }, (_, index) => index + 1)
   .filter(number => number !== VALKYRON_RESOURCE), 5);
 
 function SponsorCarousel({ paused }: { paused: boolean }) {
@@ -47,13 +57,13 @@ function SponsorCarousel({ paused }: { paused: boolean }) {
     return () => window.clearInterval(timer);
   }, [paused]);
 
-  const valkyronLogo = sponsorAssets.get(VALKYRON_RESOURCE);
+  const valkyronLogo = tvResources.get(VALKYRON_RESOURCE);
   return <footer className="rayocero-tv-sponsors">
     <section aria-label="Patrocinadores" className="rayocero-tv-sponsor-track">
       <ul className="rayocero-tv-sponsor-list">
         {sponsorPages[page].map(number => <li key={number} className="rayocero-tv-sponsor">
-          {sponsorAssets.has(number)
-            ? <img src={sponsorAssets.get(number)} alt={`Patrocinador ${number}`} />
+          {tvResources.has(number)
+            ? <img src={tvResources.get(number)} alt={`Patrocinador ${number}`} />
             : <span>Recurso {number}</span>}
         </li>)}
       </ul>
@@ -78,16 +88,35 @@ function makeBoards(feed: Feed) {
   const live = feed.matches.filter(game=>LIVE.has(game.mstatus) && !published.has(game.id));
   const results = feed.matches.filter(game=>(ENDED.has(game.mstatus) || game.status==='DONE') && !published.has(game.id))
     .sort((a,b)=>(b.actual_end ?? b.starts_at ?? '').localeCompare(a.actual_end ?? a.starts_at ?? '') || b.number-a.number);
+  const upcomingByDay = new Map<string, Game[]>();
+  const serverTime = Date.parse(feed.as_of);
+  const now = Number.isFinite(serverTime) ? serverTime : Date.now();
+  const upcoming = feed.matches
+    .filter(game => !published.has(game.id) && (game.status === 'READY' || game.status === 'PENDING')
+      && (game.mstatus === 'PROGRAMADO' || game.mstatus === 'LLAMADO'))
+    .map(game => ({ game, start: Date.parse(game.starts_at ?? '') }))
+    .filter(({ start }) => start >= now)
+    .sort((a, b) => a.start - b.start || a.game.number - b.game.number);
+  for (const { game, start } of upcoming) {
+    const day = dateKey(start, feed.tz);
+    const games = upcomingByDay.get(day) ?? [];
+    games.push(game);
+    upcomingByDay.set(day, games);
+  }
   const officialBoards = [...officialByDay.entries()]
     .map(([day, rows]) => ({ day, rows, hasScores: rows.some(row => row.result_kind === 'SETS') }))
     .sort((a, b) => Number(b.hasScores) - Number(a.hasScores) || b.day.localeCompare(a.day))
     .flatMap(({ day, rows }) => chunks(rows, 4).map((official, index) => ({
-      id: `excel-${day}-${index}`, title: 'Resultados oficiales', subtitle: fmtDateLong(day), official,
+      id: `excel-${day}-${index}`, title: 'Resultados oficiales', subtitle: fmtDateLong(day), official, duration: RESULT_DURATION,
     })));
   const boards: Board[] = [
-    ...chunks(live,4).map((games,i)=>({ id:`live-${i}`,title:'Ahora en cancha',subtitle:'Partidos en juego o en cancha',games })),
+    ...chunks(live,4).map((games,i)=>({ id:`live-${i}`,title:'Ahora en cancha',subtitle:'Partidos en juego o en cancha',games, duration: DEFAULT_DURATION })),
     ...officialBoards,
-    ...chunks(results.slice(0,16),4).map((games,i)=>({ id:`results-${i}`,title:'Últimos resultados',subtitle:'Marcadores registrados',games })),
+    ...chunks(results.slice(0,16),4).map((games,i)=>({ id:`results-${i}`,title:'Últimos resultados',subtitle:'Marcadores registrados',games, duration: RESULT_DURATION })),
+    ...[...upcomingByDay].flatMap(([day, matches]) => chunks(matches, 4).map((games, index) => ({
+      id: `upcoming-${day}-${index}`, title: 'Próximos partidos', subtitle: fmtDateLong(day), games,
+      upcoming: true, duration: UPCOMING_DURATION,
+    }))),
   ];
   for (const category of feed.categories) {
     const groups = new Map<string, { label: string; games: Game[] }>();
@@ -124,7 +153,7 @@ function makeBoards(feed: Feed) {
       }
       if (!counted.length) continue;
       for (const [page,table] of chunks(standings([...names.keys()],counted),7).entries()) {
-        boards.push({id:`${id}:${page}`,title:category.name,subtitle:`${group.label} · Clasificación provisional`,table,names});
+        boards.push({id:`${id}:${page}`,title:category.name,subtitle:`${group.label} · Clasificación provisional`,table,names,duration:DEFAULT_DURATION});
       }
     }
   }
@@ -169,17 +198,25 @@ export default function RayoceroTV({ db }: { db: SupabaseClient }) {
   const boards=useMemo(()=>feed ? makeBoards(feed) : [],[feed]);
   const total=boards.length;
   const board=boards[index % Math.max(1,total)];
+  const boardId = board?.id;
+  const duration = board?.duration ?? DEFAULT_DURATION;
   const titles=useMemo(()=>new Map(feed?.categories.map(category=>[category.id,category.name])),[feed]);
   useEffect(()=>{
-    if(paused || total<2) return;
-    const timer=window.setInterval(()=>setIndex(value=>(value+1)%total),12_000);
-    return ()=>window.clearInterval(timer);
-  },[paused,total]);
+    if(paused || total<2 || !boardId) return;
+    const timer=window.setTimeout(()=>setIndex(value=>(value+1)%total),duration);
+    return ()=>window.clearTimeout(timer);
+  },[paused,total,boardId,duration]);
 
   const rotationLabel = paused ? 'Reanudar rotación' : 'Pausar rotación';
+  const tvLogo = tvResources.get(TV_LOGO_RESOURCE);
   return <main className="rayocero-tv bg-[#10130f] text-paper">
     <header className="rayocero-tv-header border-b border-lime/25">
-      <div className="rayocero-tv-brand"><Logo className="rayocero-tv-logo" /><span className="rounded-lg bg-lime px-2 py-1 font-bold text-ink">TV</span></div>
+      <div className="rayocero-tv-brand">
+        {tvLogo ? <img src={tvLogo} alt="Rayocero TV" className="rayocero-tv-brand-image" /> : <>
+          <Logo className="rayocero-tv-logo" />
+          <span className="rounded-lg bg-lime px-2 py-1 font-bold text-ink">TV</span>
+        </>}
+      </div>
       <div className="rayocero-tv-controls">
         <button type="button" className="btn-ghost btn-sm" aria-label={rotationLabel} onClick={()=>setPaused(value=>!value)}>
           {paused ? <Play size={15} aria-hidden="true" /> : <Pause size={15} aria-hidden="true" />}
@@ -213,13 +250,16 @@ export default function RayoceroTV({ db }: { db: SupabaseClient }) {
           {board.official.map(result => <OfficialResultCard key={result.source_row} result={result} timeZone={feed?.tz ?? 'America/Caracas'} tv />)}
         </div>}
         {board.games && <div className="rayocero-tv-grid">{board.games.map(game=><article key={game.id} className="rayocero-tv-result rayocero-tv-game rounded-2xl border border-white/10 bg-white/5">
-          <p className="rayocero-tv-result-meta font-semibold">{[titles.get(game.category_id),game.round_name,game.court].filter(Boolean).join(' · ')}</p>
+          <p className="rayocero-tv-result-meta font-semibold">
+            <span>{[titles.get(game.category_id),game.round_name,game.court || (board.upcoming ? 'Cancha por asignar' : null)].filter(Boolean).join(' · ')}</span>
+            {board.upcoming && game.starts_at && feed && <time className="text-lime" dateTime={game.starts_at}>{fmtTime12(Date.parse(game.starts_at), feed.tz)}</time>}
+          </p>
           {([[game.home,'a',game.slot_a],[game.away,'b',game.slot_b]] as const).map(([label,side,slot])=><div key={side}
             className="rayocero-tv-side">
             <span className={slot && game.winner===slot ? 'font-bold text-lime' : 'font-semibold'}>{label ?? 'Pareja por definir'}</span>
             <div className="flex gap-1 font-mono tabular-nums">{game.sets.map((set,i)=><span key={i} className="min-w-[2ch] text-center">{set[side]}</span>)}</div>
           </div>)}
-          {!game.sets.length && <p className="mt-1 text-sm text-white/65">{game.mstatus==='WALKOVER'?'Walkover':game.mstatus==='RETIRADO'?'Retiro':'Sin marcador registrado'}</p>}
+          {!board.upcoming && !game.sets.length && <p className="mt-1 text-sm text-white/65">{game.mstatus==='WALKOVER'?'Walkover':game.mstatus==='RETIRADO'?'Retiro':'Sin marcador registrado'}</p>}
         </article>)}</div>}
         {board.table && <div className="rayocero-tv-table rounded-2xl border border-white/10 bg-white/5">
           <table className="w-full text-left">

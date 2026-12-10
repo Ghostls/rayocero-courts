@@ -41,6 +41,13 @@
   width: clamp(8rem, 17vw, 21rem);
 }
 
+.rayocero-tv-brand-image {
+  width: clamp(8rem, 19vw, 22rem);
+  height: clamp(1.75rem, 5vh, 3.85rem);
+  object-fit: contain;
+  object-position: left center;
+}
+
 .rayocero-tv-brand,
 .rayocero-tv-controls,
 .rayocero-tv-pages {
@@ -300,6 +307,11 @@
 
   .rayocero-tv-logo {
     width: 7rem;
+  }
+
+  .rayocero-tv-brand-image {
+    width: 7rem;
+    height: 1.45rem;
   }
 
   .rayocero-tv-date {

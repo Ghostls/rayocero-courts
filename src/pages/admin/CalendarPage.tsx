@@ -45,7 +45,7 @@ function Inner({ t }: { t: Tournament }) {
   const dayEnd = zonedToTs(dayCfg.date, dayCfg.close, t.tz);
   const height = ((dayEnd - dayStart) / MIN) * PX_MIN;
   const hours: number[] = [];
-  for (let ts = Math.ceil(dayStart / (60 * MIN)) * 60 * MIN; ts < dayEnd; ts += 60 * MIN) hours.push(ts);
+  for (let ts = Math.ceil(dayStart / (75 * MIN)) * 75 * MIN; ts < dayEnd; ts += 75 * MIN) hours.push(ts);
   const dayMatches = ds.matches.filter((m) => m.tournamentId === t.id && m.start != null && m.courtId && m.start >= dayStart && m.start < dayEnd && m.status !== 'BYE');
   const unscheduled = ds.matches.filter((m) => m.tournamentId === t.id && m.start == null && m.status !== 'BYE' && m.mstatus !== 'CANCELADO' && (sport === 'ALL' || m.sport === sport));
   const canException = can(role, 'schedule.exception');

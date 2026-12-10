@@ -2,7 +2,7 @@
 
 Plataforma de torneos de **pádel y tenis de playa** (Valkyron Group). Cinco interfaces (pública, jugador, gestión, mesa técnica, árbitros), cuadros, planificador de canchas, cobros RAYOCERO PAY, kits, avisos, ranking y reportes.
 
-> **Estado real (leer primero):** la interfaz corre sobre un almacén **local en el navegador** (modo DEMO). El esquema SQL y las RPC están listos y probados en PostgreSQL 16, pero **no están conectados a la UI**. WhatsApp, validación bancaria y NFC reales están **pendientes de credenciales**. Detalle en `docs/PENDIENTES.md`.
+> El piloto de Valencia se conecta a Supabase Auth y permite inscribir parejas desde Mesa, registrar llegadas y entregar kits. La demo local se activa con `VITE_COURTS_DEMO=true` en desarrollo. Consulta [la guía del piloto](docs/PILOTO.md) para configurar el entorno y verificar las funciones disponibles.
 
 ## Arranque rápido
 ```bash

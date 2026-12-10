@@ -37,7 +37,7 @@ export default function PlayerPortal() {
       <div className="mx-auto max-w-md space-y-6">
         <Card glow className="space-y-4">
           <h1 className="h-display text-2xl">Mi portal</h1>
-          <p className="text-sm text-white/60">Entra con tu documento para ver tus partidos, tu saldo y tu QR de llegada.</p>
+          <p className="text-sm text-white/60">Entra con tu email para ver tus partidos, tu saldo y tu QR de llegada.</p>
           <Field label="Cédula / documento"><input className="input" value={doc} onChange={(e) => setDoc(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && login()} /></Field>
           <button className="btn-lime w-full" onClick={login}>Entrar</button>
           <p className="text-[11px] text-white/40">Modo demo: sin contraseña. En producción: OTP por WhatsApp/SMS o correo mediante Supabase Auth.</p>

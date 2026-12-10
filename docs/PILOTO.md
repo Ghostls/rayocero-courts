@@ -28,8 +28,23 @@ La demo local se puede ejecutar con `npm ci`, `npm test` y `npm run dev`. Usa da
 
 Las pruebas SQL están en `supabase/tests/`. `pilot_access.sql` puede ejecutarse con psql como dueño del esquema en una base de pruebas. Crea sus propios datos y los revierte al terminar. `behavior.sql` está pensado para una base local descartable con identidad simulada.
 
-## Estado de la integración
+## Activar la conexión
 
-Este paquete prepara la base y el acceso inicial. La interfaz todavía funciona con el almacén local. El inicio de sesión, resolución de rol por torneo y persistencia de las pantallas en Supabase son la siguiente integración. Las funciones de caja y captura de resultados requieren completar validaciones de negocio antes de habilitarse para usuarios del navegador.
+1. Comprueba que Valencia y los roles ya existen en la base. Ejecuta `supabase/migrations/008_valencia_pilot_operations.sql` desde SQL Editor.
+2. Copia `.env.example` a `.env.local`. Configura `VITE_SUPABASE_URL` y `VITE_SUPABASE_PUBLISHABLE_KEY` con los datos públicos de Courts.
+3. Ejecuta `npm ci` y `npm run dev`. Reinicia Vite después de editar las variables. Con Supabase configurado, la aplicación abre el piloto de Valencia.
+4. Prueba con cuentas distintas en dos ventanas privadas. Desde Mesa inscribe una pareja ficticia y registra una llegada. Desde Kits pulsa Actualizar, verifica la llegada y ensaya la entrega cuando Dirección haya configurado el stock y se cumpla la regla del torneo. Desde Caja verifica que puedes consultar los movimientos y que la pantalla de Mesa no se muestra.
 
-Para el piloto multiusuario, el flujo de aceptación es crear torneo, inscribir pareja, registrar y confirmar pago, hacer check-in, entregar kit y cargar y validar un resultado. Verifica en paralelo el aislamiento entre torneos, la lectura de los datos propios por jugador y el acceso a caja por rol.
+El piloto conecta inicio y cierre de sesión, categorías, inscripciones de mesa, llegadas y entrega de kits. Caja, calendario y marcadores funcionan en consulta. Faltan la carga de parejas ya inscritas en Xporty, la configuración de canchas y horarios, el sorteo, la captura y validación de resultados y el cobro. El torneo en borrador se mantiene visible para el personal autorizado.
+
+## Comparación en paralelo
+
+Usa los mismos casos representativos en ambos sistemas y anota tiempo por tarea, correcciones necesarias y discrepancias entre operadores. Incluye una pareja duplicada, una inscripción de Máster de nivel no permitido, una llegada registrada desde dos sesiones y una entrega de kit. Mantén Xporty como registro oficial mientras validas el piloto.
+
+## Cuentas reales y registro de jugadores
+
+Aplica `009_courts_player_accounts.sql` después de la migración 008. En Supabase Auth, habilita el registro con correo y la confirmación por correo, y añade la URL de la aplicación a las URLs permitidas de redirección. Prueba el correo y la redirección con una cuenta propia antes de anunciar el registro.
+
+En Courts, el jugador crea su cuenta, confirma el correo e inicia sesión. Al activar su perfil recibe su identificación de Jugador. Para el personal, Supabase Auth identifica al usuario y Courts consulta `staff_members` para determinar el rol y el torneo. El registro de jugador nunca asigna permisos de personal. Un perfil nuevo empieza sin inscripciones y su alta no vincula parejas que ya existan en Mesa o Xporty.
+
+Sin credenciales públicas de Supabase, la aplicación muestra un aviso de configuración. El simulador de roles queda disponible únicamente en desarrollo mediante `VITE_COURTS_DEMO=true` con las variables de Supabase vacías.

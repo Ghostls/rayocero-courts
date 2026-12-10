@@ -28,19 +28,14 @@ export function TennisBall({ size = 120, className }: { size?: number; className
   );
 }
 
-export function Logo({ compact = false }: { compact?: boolean }) {
+export function Logo({ compact = false, className }: { compact?: boolean; className?: string }) {
   return (
-    <div className="flex items-center gap-2.5">
-      <div className="relative grid h-9 w-9 place-items-center rounded-full bg-lime text-ink shadow-[0_0_24px_-4px_rgba(198,241,53,.8)]">
-        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8Z" fill="currentColor" /></svg>
-      </div>
-      {!compact && (
-        <div className="leading-none">
-          <div className="font-display text-[15px] font-extrabold tracking-tight">RAYO<span className="text-lime">CERO</span></div>
-          <div className="label mt-1 !text-[9px]">Courts</div>
-        </div>
-      )}
-    </div>
+    <span className={cx('relative block max-w-full shrink-0 overflow-hidden',
+      compact ? 'aspect-square' : 'aspect-[512/92]', className ?? (compact ? 'w-9' : 'w-32 sm:w-44'))}>
+      <img src={`${import.meta.env.BASE_URL}rayocero-logo.webp`} alt="Rayocero Courts" width={512} height={512}
+        className={cx('absolute top-1/2 h-auto max-w-none -translate-y-1/2 contrast-125 mix-blend-screen',
+          compact ? '-left-[39.286%] w-[609.524%]' : 'left-0 w-full')} />
+    </span>
   );
 }
 

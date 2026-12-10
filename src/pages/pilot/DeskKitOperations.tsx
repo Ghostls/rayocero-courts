@@ -1,0 +1,415 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { Camera, Check, Gift, RefreshCw, Search, Undo2, UserSquare2 } from 'lucide-react';
+import { normDoc, normPhone } from '../../lib/util';
+import { Card, Chip, Field, Modal, Stat } from '../../ui/kit';
+import { REG_LABEL } from '../admin/labels';
+import type { RegStatus } from '../../types';
+
+type KitRule = 'SOLO_CHECKIN' | 'CHECKIN_Y_ALGUN_PAGO' | 'CHECKIN_Y_PAGO_TOTAL';
+type Mode = 'mesa' | 'kits';
+interface Player { id: string; code: string; first_name: string; last_name: string; doc_id?: string | null; phone?: string | null }
+interface Entry { id: string; category_id: string; code: string; status: RegStatus }
+interface Registration extends Entry { registration_players: { players: Player | null }[] }
+interface Participant extends Player { entries: Entry[] }
+interface Arrival { id: string; player_id: string; at: string }
+interface Delivery { id: string; player_id: string; at: string; reversed_at: string | null }
+interface DeskData {
+  players: Participant[]; arrivals: Map<string, string>; deliveries: Delivery[];
+  received: Map<string, Delivery>;
+}
+const PAGE = 100;
+const ACTIVE = new Set<RegStatus>(['CONFIRMADA_SIN_PAGO', 'PAGO_PARCIAL', 'PAGADA']);
+const RULE_LABEL: Record<KitRule, string> = {
+  SOLO_CHECKIN: 'Llegada registrada',
+  CHECKIN_Y_ALGUN_PAGO: 'Llegada y algún pago confirmado',
+  CHECKIN_Y_PAGO_TOTAL: 'Llegada y pago total',
+};
+const name = (player: Player) => `${player.first_name} ${player.last_name}`.trim();
+const fold = (value: string) => value.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
+const eligibleEntry = (player: Participant) => player.entries.some(entry => ACTIVE.has(entry.status));
+const errorText = (error: unknown) => error instanceof Error ? error.message : 'No se pudo completar la operación.';
+
+async function pages<T>(request: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null; count: number | null }>, signal: AbortSignal) {
+  const rows: T[] = [];
+  while (!signal.aborted) {
+    const { data, error, count } = await request(rows.length, rows.length + PAGE - 1);
+    if (error) throw new Error(error.message);
+    if (!data?.length) break;
+    rows.push(...data);
+    if (count !== null ? rows.length >= count : data.length < PAGE) break;
+  }
+  return rows;
+}
+
+async function load(db: SupabaseClient, tournament: string, mode: Mode, signal: AbortSignal): Promise<DeskData> {
+  const playerFields = mode === 'mesa' ? 'id,code,first_name,last_name,doc_id,phone' : 'id,code,first_name,last_name';
+  const [registrations, arrivals, deliveries] = await Promise.all([
+    pages((from, to) => db.from('registrations').select(`id,category_id,code,status,registration_players(players(${playerFields}))`, { count: 'exact' })
+      .eq('tournament_id', tournament).order('id').range(from, to).abortSignal(signal).returns<Registration[]>(), signal),
+    pages((from, to) => db.from('check_ins').select('id,player_id,at', { count: 'exact' })
+      .eq('tournament_id', tournament).order('id').range(from, to).abortSignal(signal).returns<Arrival[]>(), signal),
+    pages((from, to) => db.from('kit_deliveries').select('id,player_id,at,reversed_at', { count: 'exact' })
+      .eq('tournament_id', tournament).order('id').range(from, to).abortSignal(signal).returns<Delivery[]>(), signal),
+  ]);
+  const roster = new Map<string, Participant>();
+  const playerStatuses = new Set(['CANCELADA', 'RETIRADA']);
+  for (const { registration_players, ...entry } of registrations) {
+    for (const { players: player } of registration_players) {
+      if (!player) continue;
+      const person = roster.get(player.id) ?? { ...player, entries: [] };
+      person.entries.push(entry);
+      roster.set(player.id, person);
+    }
+  }
+  const delivered = new Map(deliveries.filter(item => !item.reversed_at).map(item => [item.player_id, item]));
+  const arrived = new Map(arrivals.map(item => [item.player_id, item.at]));
+  return {
+    players: [...roster.values()].filter(player => player.entries.some(entry => !playerStatuses.has(entry.status))
+      || delivered.has(player.id) || arrived.has(player.id)).sort((a, b) => name(a).localeCompare(name(b), 'es')),
+    arrivals: arrived, deliveries: deliveries.sort((a, b) => b.at.localeCompare(a.at)), received: delivered,
+  };
+}
+
+export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles, revision, canManageStock: canReverseDelivery }: {
+  db: SupabaseClient; mode: Mode; tournament: string; timeZone: string; rule: KitRule;
+  titles: ReadonlyMap<string, string>; revision: number; canManageStock: boolean;
+}) {
+  const [data, setData] = useState<DeskData>();
+  const [loading, setLoading] = useState(true);
+  const [retry, setRetry] = useState(0);
+  const [loadError, setLoadError] = useState('');
+  const [notice, setNotice] = useState<{ message: string; error: boolean }>();
+  const [query, setQuery] = useState('');
+  const [category, setCategory] = useState('');
+  const [filter, setFilter] = useState(mode === 'kits' ? 'queue' : 'all');
+  const [limit, setLimit] = useState(24);
+  const [historyLimit, setHistoryLimit] = useState(20);
+  const [selected, setSelected] = useState('');
+  const [camera, setCamera] = useState(false);
+  const [pending, setPending] = useState(false);
+  const inFlight = useRef(false);
+  const kit = mode === 'kits';
+  const [reversing, setReversing] = useState<Delivery>();
+  const [reason, setReason] = useState('');
+  const [reverseError, setReverseError] = useState('');
+
+  useEffect(() => {
+    const request = new AbortController();
+    setLoading(true);
+    setLoadError('');
+    void load(db, tournament, mode, request.signal)
+      .then(next => { if (!request.signal.aborted) setData(next); })
+      .catch(error => { if (!request.signal.aborted) setLoadError(errorText(error)); })
+      .finally(() => { if (!request.signal.aborted) setLoading(false); });
+    return () => request.abort();
+  }, [db, tournament, mode, revision, retry]);
+
+  const date = useMemo(() => new Intl.DateTimeFormat('es-VE', { timeZone, dateStyle: 'short', timeStyle: 'short' }), [timeZone]);
+  const players = data?.players ?? [];
+  const active = players.filter(eligibleEntry);
+  const queue = active.filter(player => data?.arrivals.has(player.id) && !data.received.has(player.id));
+  const deliveredCount = active.filter(person => data?.received.has(person.id)).length;
+  const arrivedCount = active.filter(person => data?.arrivals.has(person.id)).length;
+  const ModuleIcon = kit ? Gift : UserSquare2;
+  const player = players.find(item => item.id === selected);
+  const byId = new Map(players.map(item => [item.id, item]));
+  const term = fold(query.trim());
+  const exactCode = term.replace(/^rayocero:/, '');
+  const document = normDoc(term);
+  const telephone = normPhone(term);
+  const disabled = pending || loading || !!loadError;
+  const list = players.filter(person => {
+    const arrived = data?.arrivals.has(person.id);
+    const delivered = data?.received.has(person.id);
+    if (category && !person.entries.some(entry => entry.category_id === category)) return false;
+    if (filter === 'queue' && (!arrived || delivered || !eligibleEntry(person))) return false;
+    if (filter === 'pending' && (delivered || !eligibleEntry(person))) return false;
+    if (filter === 'delivered' && !delivered) return false;
+    if (filter === 'waiting' && (arrived || delivered || !eligibleEntry(person))) return false;
+    if (filter === 'arrived' && !arrived) return false;
+    return !term || person.code.toLowerCase() === exactCode || fold(name(person)).includes(term)
+      || person.entries.some(entry => entry.code.toLowerCase() === exactCode)
+      || (!!document && (normDoc(person.doc_id) === document
+        || (/^\d+$/.test(document) && normDoc(person.doc_id)?.replace(/^[VE]/, '') === document)))
+      || (!!telephone && normPhone(person.phone) === telephone);
+  });
+
+  function lookupCode(raw: string) {
+    const code = raw.trim().toLowerCase().replace(/^rayocero:/, '');
+    const exact = players.filter(p => p.code.toLowerCase() === code);
+    if (exact.length === 1 && exact[0]) {
+      setSelected(exact[0].id);
+      setQuery('');
+      setNotice(undefined);
+    } else {
+      setQuery(raw);
+      setFilter('all');
+      setCategory('');
+      setLimit(24);
+      setSelected('');
+      if (/^rayocero:/i.test(raw.trim())) {
+        setNotice({error:true,message:'Este QR no corresponde a un jugador inscrito en este torneo. Busca por nombre o código.'});
+      } else {
+        setNotice(undefined);
+      }
+    }
+  }
+
+  function openReversal(delivery: Delivery) {
+    setReason('');
+    setReverseError('');
+    setReversing(delivery);
+  }
+
+  async function reverseDelivery() {
+    const note = reason.trim();
+    if (!reversing || !canReverseDelivery || disabled || inFlight.current || note.length < 3 || note.length > 200) return;
+    inFlight.current = true;
+    setPending(true);
+    setReverseError('');
+    setNotice(undefined);
+    try {
+      const { error } = await db.rpc('courts_reverse_kit_delivery', {
+        p_tournament: tournament, p_delivery: reversing.id, p_reason: note,
+      });
+      if (error) throw new Error(error.message);
+      setNotice({ error: false, message: 'Entrega revertida.' });
+      setReversing(undefined);
+    } catch (error) {
+      setReverseError(errorText(error));
+    } finally {
+      setLoading(true);
+      setRetry(value => value+1);
+      setPending(false);
+      inFlight.current = false;
+    }
+  }
+
+  async function save(person: Participant) {
+    if (!data || disabled || inFlight.current || !eligibleEntry(person)) return;
+    if (kit ? (!data.arrivals.has(person.id) || data.received.has(person.id)) : data.arrivals.has(person.id)) return;
+    inFlight.current = true;
+    setPending(true);
+    setNotice(undefined);
+    try {
+      const { data: recorded, error } = await db.rpc(kit ? 'rpc_deliver_kit' : 'courts_pilot_check_in', {
+        p_tournament: tournament, p_player: person.id,
+      });
+      if (error) throw new Error(error.message);
+      setNotice({ error: false, message: kit ? `Kit entregado a ${name(person)}.` :
+        recorded === false ? 'La llegada ya estaba registrada.' : `Llegada registrada para ${name(person)}.` });
+    } catch (error) {
+      setNotice({ error: true, message: errorText(error) });
+    } finally {
+      setLoading(true);
+      setRetry(value => value + 1);
+      setPending(false);
+      inFlight.current = false;
+    }
+  }
+
+  const feedback = notice && <p role={notice.error ? 'alert' : 'status'} className={notice.error ? 'text-sm text-bad' : 'text-sm text-lime'}>{notice.message}</p>;
+  return <div className="min-w-0 space-y-5">
+    <Card className="space-y-4 border-lime/20 bg-gradient-to-br from-lime/10 via-transparent to-transparent !p-4 sm:!p-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex items-start gap-3">
+          <span className="grid size-11 shrink-0 place-items-center rounded-xl bg-lime/15 text-lime"><ModuleIcon size={22} aria-hidden="true" /></span>
+          <div className="min-w-0">
+            <h2 className="h-display text-2xl sm:text-4xl">{kit ? 'Entrega de kits' : 'Mesa técnica'}</h2>
+            <p className="mt-1 text-sm text-white/75">{kit ? `${RULE_LABEL[rule]} · Un kit por jugador` : 'Busca al jugador o escanea su QR para registrar la llegada.'}</p>
+          </div>
+        </div>
+        <button type="button" className="btn-ghost btn-sm min-h-11 w-full sm:w-auto" disabled={pending || loading} onClick={() => setRetry(value => value + 1)}>
+          <RefreshCw size={14} aria-hidden="true" /> Actualizar
+        </button>
+      </div>
+      {loading && <p role="status" className="text-sm text-white/65">Cargando padrón…</p>}
+      {loadError && <p role="alert" className="text-sm text-bad">{loadError}</p>}
+      {!player && feedback}
+    </Card>
+    {data && <>
+      <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+        {kit ? <>
+          <Stat label="Inscritos confirmados" value={active.length} />
+          <Stat label="Entregados" value={deliveredCount} />
+          <Stat label="Pendientes de entrega" value={active.length - deliveredCount} accent />
+          <Stat label="Llegaron sin kit" value={queue.length} />
+        </> : <>
+          <Stat label="Jugadores confirmados" value={active.length} />
+          <Stat label="Llegadas" value={arrivedCount} accent />
+          <Stat label="Por llegar" value={active.length - arrivedCount} />
+          <Stat label="Kits entregados" value={data.received.size} />
+        </>}
+      </div>
+      <Card className="grid gap-3 !p-4 sm:!p-5 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)]">
+        <form className="min-w-0" onSubmit={event => { event.preventDefault(); lookupCode(query); }}>
+          <Field label={kit ? 'Nombre, código o QR' : 'Nombre, cédula, teléfono o QR'} group>
+            <div className="flex gap-2">
+              <div className="relative min-w-0 flex-1">
+                <Search className="pointer-events-none absolute left-3 top-3.5 text-white/50" size={15} aria-hidden="true" />
+                <input type="search" aria-label={kit ? 'Nombre, código o QR' : 'Nombre, cédula, teléfono o QR'} className="input !pl-9" value={query} onChange={event => {
+                  setQuery(event.target.value);
+                  setNotice(undefined);
+                  if (event.target.value.trim()) setFilter('all');
+                  setLimit(24);
+                }} />
+              </div>
+              <button type="button" className="btn-ghost min-h-11 min-w-11 shrink-0 !px-3" aria-label="Escanear QR con cámara"
+                onClick={() => setCamera(true)}><Camera size={17} aria-hidden="true" /></button>
+            </div>
+          </Field>
+        </form>
+        <Field label="Categoría" className="min-w-0"><select className="input" value={category} onChange={event => { setCategory(event.target.value); setLimit(24); }}>
+          <option value="">Todas</option>
+          {[...titles].map(([id, title]) => <option key={id} value={id}>{title}</option>)}
+        </select></Field>
+        <Field label="Estado" className="min-w-0"><select className="input" value={filter} onChange={event => { setFilter(event.target.value); setLimit(24); }}>
+          <option value="all">Todos</option><option value="waiting">Por llegar</option>
+          {kit ? <><option value="queue">Llegaron sin kit</option><option value="pending">Kits pendientes</option>
+            <option value="delivered">Kit entregado</option></> : <option value="arrived">Llegaron</option>}
+        </select></Field>
+      </Card>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="h-display text-lg">{kit && filter==='queue' ? 'Cola de entrega' : 'Jugadores'}</h3>
+        <Chip tone="mute">{list.length} {list.length === 1 ? 'jugador' : 'jugadores'}</Chip>
+      </div>
+      {list.length === 0 && <Card>{kit && filter==='queue' && !term
+        ? 'Por ahora no hay jugadores que hayan llegado y tengan el kit pendiente.' : 'No hay jugadores para esta búsqueda.'}</Card>}
+      <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">
+        {list.slice(0, limit).map(person => <div key={person.id} className="glass min-w-0 space-y-3 px-4 py-4">
+          <button type="button"
+            className="flex min-h-11 w-full min-w-0 flex-wrap items-center justify-between gap-2 text-left hover:text-lime"
+            onClick={() => { setSelected(person.id); setNotice(undefined); }}>
+            <span className="min-w-0 break-words font-semibold">{name(person)}</span>
+            <PlayerState player={person} data={data} kit={kit} />
+          </button>
+          <p className="text-xs text-white/65">{[...new Set(person.entries.map(entry=>titles.get(entry.category_id) ?? 'Categoría'))].join(' · ')}</p>
+          {kit && data.arrivals.has(person.id) && !data.received.has(person.id) && eligibleEntry(person) &&
+            <button type="button" className="btn-ghost btn-sm min-h-11 w-full sm:w-auto" onClick={() => { setSelected(person.id); setNotice(undefined); }}>
+              <Gift size={14} aria-hidden="true" /> Revisar entrega
+            </button>}
+          {!kit && eligibleEntry(person) && !data.arrivals.has(person.id) &&
+            <button type="button" className="btn-ghost btn-sm" disabled={disabled} onClick={() => void save(person)}>
+              <Check size={14} aria-hidden="true" /> Registrar llegada
+            </button>}
+        </div>)}
+      </div>
+      {list.length > limit && <button type="button" className="btn-ghost btn-sm" onClick={() => setLimit(value => value + 24)}>Ver más ({list.length - limit})</button>}
+      {kit && <Card className="space-y-3">
+        <h3 className="h-display text-base">Historial de entregas</h3>
+        {data.deliveries.length === 0 && <p className="text-sm text-white/65">Aún no hay entregas registradas.</p>}
+        <ul className="divide-y divide-white/10">
+          {data.deliveries.slice(0, historyLimit).map(delivery => <li key={delivery.id}
+            className="flex flex-col gap-2 py-3 text-sm sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+            <span className="min-w-0 break-words">{byId.has(delivery.player_id) ? name(byId.get(delivery.player_id)!) : 'Jugador de registro anterior'}</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <time className="text-white/65" dateTime={delivery.at}>{date.format(new Date(delivery.at))}</time>
+              <Chip tone={delivery.reversed_at ? 'mute' : 'ok'}>{delivery.reversed_at ? 'Revertida' : 'Entregado'}</Chip>
+              {canReverseDelivery && !delivery.reversed_at && <button type="button" className="btn-ghost btn-sm min-h-11" disabled={disabled}
+                onClick={() => openReversal(delivery)}><Undo2 size={14} aria-hidden="true" /> Revertir</button>}
+            </div>
+          </li>)}
+        </ul>
+        {data.deliveries.length > historyLimit && <button type="button" className="btn-ghost btn-sm" onClick={() => setHistoryLimit(value => value + 20)}>Ver más entregas</button>}
+      </Card>}
+    </>}
+    <Modal open={!!player && !camera} title={player ? name(player) : 'Jugador'} onClose={() => { if (!pending) setSelected(''); }}>
+      {data && player && <div className="space-y-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <PlayerState player={player} data={data} kit={kit} />
+          {mode === 'mesa' && data.received.has(player.id) && <Chip tone="ok">Kit entregado</Chip>}
+        </div>
+        <p className="text-sm text-white/65">{[player.code, player.doc_id, player.phone].filter(Boolean).join(' · ')}</p>
+        {data.arrivals.has(player.id) && <p className="text-sm text-white/65">Llegada {date.format(new Date(data.arrivals.get(player.id)!))}</p>}
+        <ul className="space-y-2">
+          {player.entries.map(entry => <li key={entry.id} className="rounded-xl bg-white/5 px-3 py-2 text-sm">
+            {titles.get(entry.category_id) ?? 'Categoría'} · {REG_LABEL[entry.status]}
+          </li>)}
+        </ul>
+        {kit && !data.received.has(player.id) && <>
+          {!data.arrivals.has(player.id) && <p className="text-sm text-warn">Pendiente de registrar llegada.</p>}
+          {rule !== 'SOLO_CHECKIN' && <p className="text-sm text-white/65">Supabase verifica el pago de acuerdo con la regla del torneo al registrar la entrega.</p>}
+        </>}
+        {feedback}
+        <button type="button" className="btn-lime min-h-11 w-full sm:w-auto" onClick={() => void save(player)}
+          disabled={disabled || !eligibleEntry(player) || (kit
+            ? !data.arrivals.has(player.id) || data.received.has(player.id)
+            : data.arrivals.has(player.id))}>
+          {kit ? <Gift size={15} aria-hidden="true" /> : <Check size={15} aria-hidden="true" />}
+          {pending ? 'Guardando…' : kit ? 'Entregar kit' : 'Registrar llegada'}
+        </button>
+      </div>}
+    </Modal>
+    <Modal open={!!reversing} title="Revertir entrega" onClose={() => { if (!pending) setReversing(undefined); }}>
+      {reversing && <form className="space-y-4" onSubmit={event => { event.preventDefault(); void reverseDelivery(); }}>
+        <p className="text-sm text-white/75">Si el kit fue devuelto o la entrega se registró por error, el jugador volverá a aparecer como pendiente.</p>
+        <Field label="Motivo"><input className="input" required minLength={3} maxLength={200} value={reason}
+          onChange={event=>setReason(event.target.value)} /></Field>
+        {reverseError && <p role="alert" className="text-bad">{reverseError}</p>}
+        <button type="submit" className="btn-danger min-h-11 w-full sm:w-auto"
+          disabled={disabled || reason.trim().length < 3 || reason.trim().length > 200}>
+          {pending ? 'Guardando…' : 'Confirmar reversión'}
+        </button>
+      </form>}
+    </Modal>
+    <Modal open={camera} title="Escanear QR" onClose={() => setCamera(false)}>
+      {camera && <CameraScan onCode={code => { lookupCode(code); setCamera(false); }} />}
+    </Modal>
+  </div>;
+}
+
+function PlayerState({ player, data, kit }: { player: Participant; data: DeskData; kit: boolean }) {
+  if (kit && data.received.has(player.id)) return <Chip tone="ok">Kit entregado</Chip>;
+  if (!eligibleEntry(player)) return <Chip tone="warn">Inscripción pendiente</Chip>;
+  if (!data.arrivals.has(player.id)) return <Chip tone="warn">Por llegar</Chip>;
+  return kit ? <Chip tone="info">Llegó · kit pendiente</Chip> : <Chip tone="ok">Llegó</Chip>;
+}
+
+type Detector = new (options: { formats: string[] }) => {
+  detect(video: HTMLVideoElement): Promise<{ rawValue: string }[]>;
+};
+function CameraScan({ onCode }: { onCode: (code: string) => void }) {
+  const video = useRef<HTMLVideoElement>(null);
+  const callback = useRef(onCode);
+  const [error, setError] = useState('');
+  useEffect(() => { callback.current = onCode; }, [onCode]);
+  useEffect(() => {
+    const CameraDetector = (window as Window & { BarcodeDetector?: Detector }).BarcodeDetector;
+    let stream: MediaStream | undefined;
+    let stopped = false;
+    let timer: number | undefined;
+    async function open() {
+      if (!CameraDetector || !navigator.mediaDevices?.getUserMedia) {
+        setError('La cámara QR no está disponible en este navegador. Usa un lector o escribe el código.');
+        return;
+      }
+      try {
+        const detector = new CameraDetector({ formats: ['qr_code'] });
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+        if (stopped || !video.current) { stream.getTracks().forEach(track => track.stop()); return; }
+        video.current.srcObject = stream;
+        await video.current.play();
+        async function scan() {
+          if (stopped || !video.current) return;
+          try {
+            const result = await detector.detect(video.current);
+            if (!stopped && result[0]?.rawValue) { callback.current(result[0].rawValue); return; }
+          } catch { /* Un fotograma puede no estar listo durante la apertura. */ }
+          if (!stopped) timer = window.setTimeout(scan, 150);
+        }
+        void scan();
+      } catch {
+        stream?.getTracks().forEach(track => track.stop());
+        if (!stopped) setError('No se pudo abrir la cámara. Usa un lector o escribe el código.');
+      }
+    }
+    void open();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      stream?.getTracks().forEach(track => track.stop());
+    };
+  }, []);
+  return error ? <p role="status" className="text-sm text-warn">{error}</p> : <video className="w-full rounded-xl" ref={video} muted playsInline />;
+}

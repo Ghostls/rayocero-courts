@@ -34,7 +34,7 @@ function PlayerFields({ v, onChange, title, cat }: { v: PlayerInput; onChange: (
       </div>
       <label className="flex cursor-pointer items-start gap-3 rounded-2xl border border-white/10 bg-white/5 p-3 text-xs text-white/70">
         <input type="checkbox" className="mt-0.5 accent-[#C6F135]" checked={!!v.whatsappConsent} onChange={(e) => set({ whatsappConsent: e.target.checked })} />
-        <span>Acepto recibir avisos oficiales del torneo por WhatsApp (horarios, cambios, resultados). Puedo retirar mi consentimiento cuando quiera.</span>
+        <span>Acepto recibir avisos oficiales del torneo por WhatsApp (horarios, cambios, resultados).</span>
       </label>
     </div>
   );
@@ -128,7 +128,7 @@ export default function RegisterPage() {
                     {prev && <button className="btn-ghost btn-sm" onClick={() => setPartners({ ...partners, [c.id]: { ...prev } })}>Misma pareja</button>}
                     <button className={cx('btn-sm', p === 'BUSCO' ? 'btn-lime' : 'btn-ghost')} onClick={() => setPartners({ ...partners, [c.id]: p === 'BUSCO' ? blank() : 'BUSCO' })}>Busco pareja</button>
                   </div></div>
-                {p === 'BUSCO' ? <p className="text-sm text-white/60">Quedarás visible como “busca pareja” para la organización, que podrá emparejarte. No se genera cobro hasta tener pareja.</p> :
+                {p === 'BUSCO' ? <p className="text-sm text-white/60">Quedarás visible como busca pareja</p> :
                   <PlayerFields v={(p as PlayerInput) ?? blank()} onChange={(x) => setPartners({ ...partners, [c.id]: x })} title="Tu pareja" cat={c} />}
               </Card>
             );
