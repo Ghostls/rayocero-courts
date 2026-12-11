@@ -17,9 +17,11 @@ interface Delivery {
   id: string; player_id: string; at: string; reversed_at: string | null;
   shirt_size?: string | null; note?: string | null;
 }
+interface KitRequest { player_id: string; shirt_size: string }
 interface DeskData {
   players: Participant[]; arrivals: Map<string, string>; deliveries: Delivery[];
   received: Map<string, Delivery>;
+  requestedSizes: Map<string, string>;
 }
 const PAGE = 100;
 const SHIRT_SIZES = ['XXS', 'XS', 'S', 'M', 'L', 'XL', '2XL', '3XL', '4XL'];
@@ -50,13 +52,15 @@ async function pages<T>(request: (from: number, to: number) => PromiseLike<{ dat
 async function load(db: SupabaseClient, tournament: string, mode: Mode, signal: AbortSignal): Promise<DeskData> {
   const playerFields = mode === 'mesa' ? 'id,code,first_name,last_name,doc_id,phone' : 'id,code,first_name,last_name';
   const deliveryFields = mode === 'kits' ? 'id,player_id,at,reversed_at,shirt_size,note' : 'id,player_id,at,reversed_at';
-  const [registrations, arrivals, deliveries] = await Promise.all([
+  const [registrations, arrivals, deliveries, requests] = await Promise.all([
     pages((from, to) => db.from('registrations').select(`id,category_id,code,status,registration_players(players(${playerFields}))`, { count: 'exact' })
       .eq('tournament_id', tournament).order('id').range(from, to).abortSignal(signal).returns<Registration[]>(), signal),
     pages((from, to) => db.from('check_ins').select('id,player_id,at', { count: 'exact' })
       .eq('tournament_id', tournament).order('id').range(from, to).abortSignal(signal).returns<Arrival[]>(), signal),
     pages((from, to) => db.from('kit_deliveries').select(deliveryFields, { count: 'exact' })
       .eq('tournament_id', tournament).order('id').range(from, to).abortSignal(signal).returns<Delivery[]>(), signal),
+    mode === 'kits' ? pages((from, to) => db.from('courts_kit_requests').select('player_id,shirt_size', { count: 'exact' })
+      .eq('tournament_id', tournament).order('player_id').range(from, to).abortSignal(signal).returns<KitRequest[]>(), signal) : [],
   ]);
   const roster = new Map<string, Participant>();
   const playerStatuses = new Set(['CANCELADA', 'RETIRADA']);
@@ -74,6 +78,7 @@ async function load(db: SupabaseClient, tournament: string, mode: Mode, signal: 
     players: [...roster.values()].filter(player => player.entries.some(entry => !playerStatuses.has(entry.status))
       || delivered.has(player.id) || arrived.has(player.id)).sort((a, b) => name(a).localeCompare(name(b), 'es')),
     arrivals: arrived, deliveries: deliveries.sort((a, b) => b.at.localeCompare(a.at)), received: delivered,
+    requestedSizes: new Map(requests.map(row => [row.player_id,row.shirt_size])),
   };
 }
 
@@ -122,6 +127,7 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
   const ModuleIcon = kit ? Gift : UserSquare2;
   const player = players.find(item => item.id === selected);
   const selectedDelivery = player ? data?.received.get(player.id) : undefined;
+  const requestedSize = player ? data?.requestedSizes.get(player.id) : undefined;
   const byId = new Map(players.map(item => [item.id, item]));
   const term = fold(query.trim());
   const exactCode = term.replace(/^rayocero:/, '');
@@ -146,7 +152,8 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
 
   function selectPlayer(id: string) {
     setSelected(id);
-    setShirtSize('');
+    const suggested = kit ? data?.requestedSizes.get(id) : undefined;
+    setShirtSize(suggested && SHIRT_SIZES.includes(suggested) ? suggested : '');
     setKitNote('');
     setNotice(undefined);
   }
@@ -304,6 +311,9 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
             <PlayerState player={person} data={data} kit={kit} />
           </button>
           <p className="text-xs text-white/65">{[...new Set(person.entries.map(entry=>titles.get(entry.category_id) ?? 'Categoría'))].join(' · ')}</p>
+          {kit && <p className="text-sm text-white/75">Talla solicitada <span className="font-semibold text-white">
+            {sizeLabel(data.requestedSizes.get(person.id))}
+          </span></p>}
           {kit && data.arrivals.has(person.id) && !data.received.has(person.id) && eligibleEntry(person) &&
             <button type="button" className="btn-ghost btn-sm min-h-11 w-full sm:w-auto" onClick={() => selectPlayer(person.id)}>
               <Gift size={14} aria-hidden="true" /> Revisar entrega
@@ -349,6 +359,9 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
             {titles.get(entry.category_id) ?? 'Categoría'} · {REG_LABEL[entry.status]}
           </li>)}
         </ul>
+        {kit && <p className="rounded-xl border border-white/15 bg-white/5 p-3 text-sm text-white/75">
+          Talla solicitada <strong className="text-white">{sizeLabel(requestedSize)}</strong>
+        </p>}
         {kit && selectedDelivery && <div className="rounded-xl border border-white/15 bg-white/5 p-3">
           <h3 className="mb-2 font-semibold">Detalle de entrega</h3>
           <DeliveryDetails delivery={selectedDelivery} />
@@ -358,7 +371,7 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
           {rule !== 'SOLO_CHECKIN' && <p className="text-sm text-white/65">Supabase verifica el pago de acuerdo con la regla del torneo al registrar la entrega.</p>}
           <fieldset disabled={disabled || !eligibleEntry(player) || !data.arrivals.has(player.id)}
             className="min-w-0 space-y-3 rounded-xl border border-white/15 bg-white/5 p-3">
-            <Field label="Talla de la franela">
+            <Field label="Talla entregada de la franela">
               <select className="input min-h-11" value={shirtSize} onChange={event => setShirtSize(event.target.value)}>
                 <option value="">Sin registrar</option>
                 {SHIRT_SIZES.map(size => <option value={size} key={size}>{size}</option>)}
@@ -396,6 +409,10 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
       {camera && <CameraScan onCode={code => { lookupCode(code); setCamera(false); }} />}
     </Modal>
   </div>;
+}
+
+function sizeLabel(size?: string) {
+  return size === 'SIN_FRANELA' ? 'Sin franela según la inscripción' : size ?? 'Sin registrar';
 }
 
 function DeliveryDetails({ delivery }: { delivery: Delivery }) {

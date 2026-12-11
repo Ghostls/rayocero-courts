@@ -21,6 +21,15 @@ export async function readOfficialResults(db: SupabaseClient, params: {
   p_tournament?: string;
   p_category?: string;
 }, signal: AbortSignal) {
+  const valencia = params.p_tournament === '51fa8b3c-b17d-4842-ba2d-8740ebfda0ff'
+    || params.p_code?.trim().toUpperCase() === 'FVP1-VALENCIA-2026';
+  if (valencia) {
+    const result = await db.rpc('courts_valencia_order_results', params)
+      .abortSignal(signal).returns<OfficialResult[]>();
+    if (!result.error) return { rows: Array.isArray(result.data) ? result.data as OfficialResult[] : [], unavailable: false };
+    if (result.error.code !== 'PGRST202' && result.error.code !== '42883')
+      return { rows: [], unavailable: true };
+  }
   const { data, error } = await db.rpc('courts_official_results', params)
     .abortSignal(signal).returns<OfficialResult[]>();
   const missing = error?.code === 'PGRST202' || error?.code === '42883';
@@ -31,7 +40,7 @@ export function OfficialResultCard({ result, timeZone, tv = false }: {
   result: OfficialResult; timeZone: string; tv?: boolean;
 }) {
   const time = new Intl.DateTimeFormat('es-VE', { timeZone, hour: '2-digit', minute: '2-digit' }).format(new Date(result.played_at));
-  return <article className={tv ? 'rayocero-tv-result' : 'min-w-0'} aria-label={result.match_number === null ? `Resultado oficial, fila ${result.source_row}` : `Partido #${result.match_number}, resultado oficial`}>
+  return <article className={tv ? 'rayocero-tv-result' : 'min-w-0'} aria-label={result.match_number === null ? `Resultado oficial de ${result.category_label}` : `Partido #${result.match_number}, resultado oficial`}>
     <Card className={tv ? 'rayocero-tv-result-card' : 'min-w-0 space-y-2 !p-3 sm:!p-4'}>
       <div className={tv ? 'rayocero-tv-result-meta' : 'flex flex-wrap gap-x-2 gap-y-1 text-xs text-white/70'}>
         <span>{result.category_label} · {result.phase_label}</span>

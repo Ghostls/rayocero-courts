@@ -21,6 +21,7 @@ interface Court { id: string; name: string; sport: Sport; closed_dates: string[]
 interface WindowRow { day: string; opens: string; closes: string }
 interface CourtBlock { court_id: string; starts_at: string | null; ends_at: string | null }
 interface OperationalMatch extends Match {
+  orderEntry?: OrderEntry;
   sport: Sport;
   ends_at: string | null;
   duration_min?: number;
@@ -29,7 +30,13 @@ interface OperationalMatch extends Match {
   actual_start?: string | null;
   actual_end?: string | null;
 }
-interface OperationsData { courts: Court[]; days: WindowRow[]; matches: OperationalMatch[]; blocks: CourtBlock[]; warning: string; canWrite: boolean }
+interface OrderEntry {
+  source_at: string; source_court: number; move_version: number; starts_at: string; court_no: number; category_label: string; phase_label: string;
+  home_label: string | null; away_label: string | null; result_label: string | null;
+}
+const VALENCIA_ID = '51fa8b3c-b17d-4842-ba2d-8740ebfda0ff';
+
+interface OperationsData { order: OrderEntry[]; courts: Court[]; days: WindowRow[]; matches: OperationalMatch[]; blocks: CourtBlock[]; warning: string; canWrite: boolean }
 interface OperationsProps {
   db: SupabaseClient;
   tournament: EventInfo;
@@ -133,8 +140,18 @@ async function loadOperations(db: SupabaseClient, id: string, roles: Role[], cal
       : `No se pudo consultar la disponibilidad. ${blocks.error.message}`);
   }
 
+  let order: OrderEntry[] = [];
+  const manageTournament = roles.includes('SUPERADMIN') || roles.includes('DIRECTOR');
+  if ((calendar || manageTournament) && id === VALENCIA_ID) {
+    const result = await db.from('courts_valencia_calendar')
+      .select('source_at,source_court,move_version,starts_at,court_no,category_label,phase_label,home_label,away_label,result_label')
+      .eq('tournament_id', id).order('starts_at').order('court_no').limit(1000)
+      .abortSignal(signal).returns<OrderEntry[]>();
+    if (result.error) warnings.push('Orden de juego oficial no disponible. ' + result.error.message);
+    else order = result.data ?? [];
+  }
   return {
-    courts: courts.data ?? [], days: days?.data ?? [], matches,
+    order, courts: courts.data ?? [], days: days?.data ?? [], matches,
     blocks: (blocks?.data ?? []) as CourtBlock[],
     warning: warnings.join(' '), canWrite: staff && !!blocks && !blocks.error,
   };
@@ -149,6 +166,7 @@ export function MatchOperations({ db, tournament, titles, roles, revision, mode,
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState<Feedback>();
   const roleKey = roles.join(',');
+  const [operationalView, setOperationalView] = useState(false);
   const calendar = mode === 'horarios';
   const id = tournament.id;
 
@@ -186,6 +204,20 @@ export function MatchOperations({ db, tournament, titles, roles, revision, mode,
   }
 
   const editable = !!data?.canWrite && !error && !['FINALIZADO', 'ARCHIVADO'].includes(tournament.status);
+  const officialGrid = calendar && id === VALENCIA_ID && !operationalView && !!data?.order.length;
+  const gridCourts = officialGrid && data ? data.courts.filter(court => court.sport === 'PADEL') : data?.courts ?? [];
+  const gridMatches: OperationalMatch[] = officialGrid && data ? data.order.map((row, index) => {
+    const court = gridCourts.find(item => Number(item.name.match(/\d+$/)?.[0]) === row.court_no);
+    return {
+      id: row.source_at + '/' + row.source_court, orderEntry: row, category_id: row.category_label,
+      number: index + 1, round_name: row.phase_label, sport: 'PADEL', starts_at: row.starts_at,
+      ends_at: new Date(Date.parse(row.starts_at) + SLOT).toISOString(), duration_min: 75,
+      court_id: court?.id ?? null, version: row.move_version, locked: !!row.result_label, sets: [],
+      status: row.result_label ? 'DONE' : 'PENDING', mstatus: row.result_label ? 'FINALIZADO' : 'PROGRAMADO',
+      home_label: row.home_label || 'Por definir', away_label: row.away_label || 'Por definir',
+    };
+  }) : data?.matches ?? [];
+  const gridTitles = officialGrid && data ? new Map(data.order.map(row => [row.category_label, row.category_label])) : titles;
   const disabled = loading || busy;
   const feedbackView = feedback && <p role={feedback.error ? 'alert' : 'status'} className={feedback.error ? 'text-bad' : 'text-lime'}>{feedback.text}</p>;
 
@@ -203,13 +235,24 @@ export function MatchOperations({ db, tournament, titles, roles, revision, mode,
       {data?.warning && <p role="status" className="text-sm text-warn">{data.warning}</p>}
       {feedbackView}
     </Card>
+    {calendar && !!data?.order.length && <div className="flex flex-wrap gap-2">
+      <button type="button" aria-pressed={!operationalView} className={operationalView ? 'btn-ghost btn-sm' : 'btn-lime btn-sm'}
+        onClick={() => setOperationalView(false)}>Horarios del torneo</button>
+      <button type="button" aria-pressed={operationalView} className={operationalView ? 'btn-lime btn-sm' : 'btn-ghost btn-sm'}
+        onClick={() => setOperationalView(true)}>Fichas operativas</button>
+    </div>}
     {data && (calendar
-      ? <Calendar db={db} arrivalRevision={revision + refresh} data={data} tournament={tournament} titles={titles} roles={roles} editable={editable} disabled={disabled}
-          feedback={feedback} clearFeedback={() => setFeedback(undefined)}
+      ? <Calendar key={officialGrid ? 'orden' : 'fichas'} db={db} arrivalRevision={revision + refresh}
+          data={{ ...data, matches: gridMatches, courts: gridCourts }} tournament={tournament} titles={gridTitles} roles={roles}
+          editable={editable} disabled={disabled} feedback={feedback} clearFeedback={() => setFeedback(undefined)}
           refreshResult={() => { setLoading(true); setRefresh(value => value + 1); }}
-          move={(match, court, starts) => mutate('courts_move_match', {
-            p_match: match.id, p_expected_version: match.version, p_court: court, p_starts_at: new Date(starts).toISOString(),
-          }, `Horario del partido #${match.number} actualizado.`)} />
+          move={(match, court, starts) => match.orderEntry
+            ? mutate('courts_move_valencia_order', { p_source_at: match.orderEntry.source_at,
+                p_source_court: match.orderEntry.source_court, p_version: match.version, p_court: court,
+                p_starts_at: new Date(starts).toISOString() }, 'Horario oficial actualizado.')
+            : mutate('courts_move_match', {
+                p_match: match.id, p_expected_version: match.version, p_court: court, p_starts_at: new Date(starts).toISOString(),
+              }, `Horario del partido #${match.number} actualizado.`)} />
       : <Matches data={data} tournament={tournament} titles={titles} roles={roles} editable={editable} disabled={disabled}
           onResults={onResults} transition={(match, state) => mutate('courts_match_transition', {
             p_match: match.id, p_expected_version: match.version, p_status: state,
@@ -249,7 +292,9 @@ function Calendar({ db, arrivalRevision, data, tournament, titles, roles, editab
   const [drag, setDrag] = useState<OperationalMatch>();
   const [hover, setHover] = useState('');
   const { tz } = tournament;
-  const dates = dateOptions(tournament, data.days, data.matches);
+  const officialGrid = !!data.matches[0]?.orderEntry;
+  const dates = officialGrid ? [...new Set(data.matches.map(match => dateKey(startOf(match), tz)))].sort()
+    : dateOptions(tournament, data.days, data.matches);
   const today = dateKey(Date.now(), tz);
   const day = dates.includes(selected) ? selected : dates.includes(today) ? today : dates[0];
   const openDays = dates.filter(date => date >= tournament.start_date && date <= tournament.end_date
@@ -258,7 +303,7 @@ function Calendar({ db, arrivalRevision, data, tournament, titles, roles, editab
   const nextMidnight = day ? zonedToTs(day, '24:00', tz) : 0;
   const dayMatches = data.matches.filter(match => startOf(match) >= midnight && startOf(match) < nextMidnight);
   const unscheduled = data.matches.filter(match => !match.starts_at || !match.court_id);
-  const arrivalIds = roles.some(role => ARRIVAL_ROLES.has(role))
+  const arrivalIds = !officialGrid && roles.some(role => ARRIVAL_ROLES.has(role))
     ? [...new Set([...dayMatches, ...unscheduled].map(match => match.id))].sort().join(',')
     : '';
   const arrivals = useMatchArrivals(db, tournament.id, arrivalIds, arrivalRevision);
@@ -266,7 +311,7 @@ function Calendar({ db, arrivalRevision, data, tournament, titles, roles, editab
   const config = data.days.find(row => row.day === day);
   const opens = config ? zonedToTs(day, config.opens.slice(0, 5), tz) : midnight;
   const closes = config ? zonedToTs(day, closeTime(config.closes), tz) : nextMidnight;
-  const anchor = config ? opens : zonedToTs(day, '09:00', tz);
+  const anchor = config && !officialGrid ? opens : zonedToTs(day, '09:00', tz);
   const earliest = Math.min(anchor, ...dayMatches.map(startOf));
   const firstBand = anchor - Math.ceil((anchor - earliest) / SLOT) * SLOT;
   const gridStart = Math.max(midnight, firstBand);
@@ -427,8 +472,12 @@ function Calendar({ db, arrivalRevision, data, tournament, titles, roles, editab
           beginDrag={event => beginDrag(event, match)} endDrag={endDrag} />)}
       </div>
     </Card>}
-    <Modal open={!!detail} onClose={() => { if (!savingScore) setDetailId(''); }} title={`Ficha del partido #${detail?.number ?? ''}`} wide>
-      {detail && <MatchDetails key={detail.id} db={db} match={detail} tournament={tournament} arrival={arrivals?.byMatch.get(detail.id)}
+    <Modal open={!!detail} onClose={() => { if (!savingScore) setDetailId(''); }} title={detail?.orderEntry ? 'Partido del orden oficial' : `Ficha del partido #${detail?.number ?? ''}`} wide>
+      {detail?.orderEntry && <div className="space-y-3"><p>{detail.category_id} · {detail.round_name}</p>
+        <p>{detail.home_label} vs. {detail.away_label}</p><p>{detail.orderEntry.result_label || 'Programado'}</p>
+        {canEdit && movable(detail, roles) && <button className="btn-lime" disabled={disabled}
+          onClick={() => { setDetailId(''); selectMatch(detail); }}>Mover horario</button>}</div>}
+      {detail && !detail.orderEntry && <MatchDetails key={detail.id} db={db} match={detail} tournament={tournament} arrival={arrivals?.byMatch.get(detail.id)}
         category={titles.get(detail.category_id)} court={data.courts.find(court => court.id === detail.court_id)?.name}
         canSeeContacts={roles.some(role => CONTACT_ROLES.has(role))}
         scoreRoles={roles} canScore={roles.some(role => can(role, 'result.record', detail.sport))}
@@ -438,7 +487,7 @@ function Calendar({ db, arrivalRevision, data, tournament, titles, roles, editab
           selectMatch(detail);
         } : undefined} disabled={disabled} />}
     </Modal>
-    <Modal open={!!target} onClose={() => { if (!disabled) setTarget(undefined); }} title={`Mover partido #${target?.match.number ?? ''}`}>
+    <Modal open={!!target} onClose={() => { if (!disabled) setTarget(undefined); }} title={target?.match.orderEntry ? 'Mover horario oficial' : `Mover partido #${target?.match.number ?? ''}`}>
       {target && <form className="space-y-4" onSubmit={submitMove}>
         <p className="font-semibold">{titles.get(target.match.category_id)} · {target.match.round_name}</p>
         {target.match.mstatus === 'LLAMADO' && <p className="text-sm text-warn">Al cambiar el horario, el partido vuelve a Programado.</p>}
@@ -470,13 +519,13 @@ function ScheduleMatch({ match, arrival, title, time, editable, disabled, select
   match: OperationalMatch; arrival?: MatchArrival; title?: string; time?: string; editable: boolean; disabled: boolean;
   select: () => void; beginDrag: (event: DragEvent<HTMLElement>) => void; endDrag: () => void;
 }) {
-  const label = `#${match.number} · ${title ?? 'Partido'}`;
+  const label = match.orderEntry ? match.category_id : `#${match.number} · ${title ?? 'Partido'}`;
   const content = <>
     <span className="flex items-center justify-between gap-1 text-[11px] font-semibold text-lime">
       <span className="truncate">{label}</span>
       {editable ? <GripVertical size={14} className="shrink-0" aria-hidden="true" /> : match.locked && <Lock size={12} aria-hidden="true" />}
     </span>
-    <span className="block truncate text-[11px] text-white/65">{match.round_name}</span>
+    <span className="block truncate text-[11px] text-white/65">{match.round_name} {match.orderEntry?.result_label}</span>
     {arrival && <span className="flex gap-1 pt-0.5 text-[10px]">
       <ArrivalMarker side="Local" count={arrival.home_arrived} compact />
       <ArrivalMarker side="Visitante" count={arrival.away_arrived} compact />
@@ -638,6 +687,62 @@ function useMatchArrivals(db: SupabaseClient, tournament: string, ids: string, r
   return snapshot?.tournament === tournament && snapshot.ids === ids ? snapshot : undefined;
 }
 
+function searchOrder(value: string) {
+  return value.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase().trim();
+}
+
+function TournamentOrder({ entries, tz }: { entries: OrderEntry[]; tz: string }) {
+  const [day, setDay] = useState('');
+  const [category, setCategory] = useState('');
+  const [search, setSearch] = useState('');
+  const dates = [...new Set(entries.map(row => dateKey(Date.parse(row.starts_at), tz)))].sort();
+  const categories = [...new Set(entries.map(row => row.category_label))].sort();
+  const terms = searchOrder(search).split(/\s+/).filter(Boolean);
+  const filtered = entries.filter(row => {
+    if (day && dateKey(Date.parse(row.starts_at), tz) !== day) return false;
+    if (category && row.category_label !== category) return false;
+    const labels = searchOrder([row.home_label, row.away_label, row.phase_label, row.category_label,
+      'Cancha ' + row.court_no, fmtTime(Date.parse(row.starts_at), tz)].join(' '));
+    return terms.every(term => labels.includes(term));
+  });
+  return <Card className="min-w-0 space-y-3">
+    <details open>
+      <summary className="cursor-pointer font-bold">Orden de juego oficial · {entries.length} partidos</summary>
+      <div className="my-3 grid gap-3 sm:grid-cols-3">
+        <Field label="Jornada"><select className="input" value={day} onChange={e => setDay(e.target.value)}>
+          <option value="">Todas las jornadas</option>
+          {dates.map(date => <option key={date} value={date}>{fmtDateLong(date)}</option>)}
+        </select></Field>
+        <Field label="Categoría oficial"><select className="input" value={category} onChange={e => setCategory(e.target.value)}>
+          <option value="">Todas las categorías</option>
+          {categories.map(label => <option key={label}>{label}</option>)}
+        </select></Field>
+        <Field label="Buscar en el orden de juego"><input className="input" type="search" value={search}
+          placeholder="Jugador, fase o cancha" onChange={e => setSearch(e.target.value)} /></Field>
+      </div>
+      <p className="mb-2 text-sm text-white/70" role="status">{filtered.length} partidos en la selección</p>
+      <div className="max-h-[55vh] overflow-auto" role="region" tabIndex={0} aria-label="Orden de juego por jornada">
+        <table className="w-full min-w-[48rem] text-left text-sm">
+          <thead className="sticky top-0 bg-ink"><tr>{['Fecha y hora','Cancha','Categoría y fase','Local','Visitante','Resultado'].map(label =>
+            <th key={label} scope="col" className="p-2">{label}</th>)}</tr></thead>
+          <tbody>{filtered.map(row => {
+            const instant = Date.parse(row.starts_at);
+            const date = dateKey(instant, tz);
+            return <tr key={row.starts_at + '/' + row.court_no} className="border-t border-white/10">
+              <td className="p-2 whitespace-nowrap">{date.slice(8)}/{date.slice(5,7)} · {fmtTime(instant, tz)}</td>
+              <td className="p-2">{row.court_no}</td>
+              <td className="p-2">{row.category_label}<div className="text-xs text-white/65">{row.phase_label}</div></td>
+              <td className="p-2">{row.home_label || 'Por definir'}</td>
+              <td className="p-2">{row.away_label || 'Por definir'}</td>
+              <td className="p-2">{row.result_label || 'Pendiente'}</td>
+            </tr>;
+          })}</tbody>
+        </table>
+      </div>
+    </details>
+  </Card>;
+}
+
 function Matches({ data, tournament, titles, roles, editable, disabled, transition, onResults }: {
   data: OperationsData; tournament: EventInfo; titles: ReadonlyMap<string, string>; roles: Role[];
   editable: boolean; disabled: boolean;
@@ -660,7 +765,12 @@ function Matches({ data, tournament, titles, roles, editable, disabled, transiti
     return !query || normalize(fields).includes(query);
   }).sort((a, b) => startOf(a) - startOf(b) || a.number - b.number);
 
+  const showOrder = tournament.id === VALENCIA_ID && (roles.includes('SUPERADMIN') || roles.includes('DIRECTOR'));
   return <div className="space-y-4">
+    {showOrder && (data.order.length
+      ? <TournamentOrder entries={data.order} tz={tournament.tz} />
+      : <Card>El orden de juego oficial de Valencia aún no está disponible para esta sesión.</Card>)}
+    {showOrder && <h3 className="h-display text-lg">Fichas operativas</h3>}
     <Card className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
       <Field label="Categoría">
         <select className="input" value={category} onChange={event => { setCategory(event.target.value); setLimit(36); }}>

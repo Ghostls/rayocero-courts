@@ -13,6 +13,12 @@ interface Pair {
   registration_players: { players: Person | null }[];
 }
 interface Charge { id: string; concept: string; amount_usd_cents: number; paid_usd_cents: number; balance_usd_cents: number }
+interface CashCharge {
+  registration_id: string;
+  amount_usd_cents: number;
+  payment_allocations: { usd_cents: number; payments: { status: Payment['status'] } | null }[];
+}
+interface CashTotals { charged: number; paid: number; due: number }
 interface Payment {
   id: string; method: Method; status: 'REPORTADO' | 'CONFIRMADO' | 'RECHAZADO' | 'REEMBOLSADO';
   reference: string | null; currency: 'USD' | 'VES'; amount_minor: number; usd_equiv_cents: number;
@@ -27,6 +33,10 @@ interface Props {
 }
 
 const ACTIVE = new Set<RegStatus>(['CONFIRMADA_SIN_PAGO', 'PAGO_PARCIAL', 'PAGADA']);
+const CASH_LABEL = {
+  SIN_CARGO: 'Sin cargo', SIN_SALDO: 'Sin saldo', CONFIRMADA_SIN_PAGO: 'Pendiente de acreditar',
+  PAGO_PARCIAL: 'Pago parcial', PAGADA: 'Pagado',
+} as const;
 const METHODS = ['EFECTIVO_USD','EFECTIVO_VES','PAGO_MOVIL','TRANSFERENCIA','ZELLE'] as const;
 type CashMethod = typeof METHODS[number];
 const REFERENCE = new Set<Method>(['PAGO_MOVIL','TRANSFERENCIA','ZELLE']);
@@ -40,9 +50,19 @@ const money = (minor: number, currency = 'USD') => `${currency === 'VES' ? 'Bs.'
 })}`;
 const textOf = (error: unknown) => error instanceof Error ? error.message : 'No se pudo completar la operación.';
 
-function PaidBadge() {
-  return <Chip tone="ok" className="inline-flex items-center gap-1.5">
-    <Check size={15} strokeWidth={3} aria-hidden="true" /> Pagado
+function cashState(totals?: CashTotals): keyof typeof CASH_LABEL {
+  if (!totals) return 'SIN_CARGO';
+  if (!totals.charged) return 'SIN_SALDO';
+  // Caja admite un centavo de diferencia al cerrar el saldo.
+  if (totals.paid > 0 && totals.due <= 1) return 'PAGADA';
+  return totals.paid > 0 ? 'PAGO_PARCIAL' : 'CONFIRMADA_SIN_PAGO';
+}
+
+function CashBadge({ state }: { state: keyof typeof CASH_LABEL }) {
+  return <Chip tone={state==='PAGADA' ? 'ok' : state==='PAGO_PARCIAL' ? 'warn' : 'mute'}
+    className="inline-flex items-center gap-1.5">
+    {state==='PAGADA' && <Check size={15} strokeWidth={3} aria-hidden="true" />}
+    {CASH_LABEL[state]}
   </Chip>;
 }
 
@@ -62,10 +82,34 @@ async function loadPairs(db: SupabaseClient, tournament: string, canSearchDocume
   return pairs;
 }
 
+async function loadCashTotals(db: SupabaseClient, tournament: string, signal: AbortSignal) {
+  const totals = new Map<string, CashTotals>();
+  for (let offset = 0; !signal.aborted; offset += PAGE) {
+    const { data, error } = await db.from('charges')
+      .select('registration_id,amount_usd_cents,payment_allocations(usd_cents,payments(status))')
+      .eq('tournament_id', tournament).order('id').range(offset, offset + PAGE - 1)
+      .abortSignal(signal).returns<CashCharge[]>();
+    if (error) throw new Error(error.message);
+    const charges = data ?? [];
+    for (const charge of charges) {
+      const current = totals.get(charge.registration_id) ?? { charged: 0, paid: 0, due: 0 };
+      const paid = charge.payment_allocations.reduce((sum, allocation) =>
+        sum + (allocation.payments?.status==='CONFIRMADO' ? allocation.usd_cents : 0), 0);
+      current.charged += charge.amount_usd_cents;
+      current.paid += paid;
+      current.due += Math.max(0, charge.amount_usd_cents - paid);
+      totals.set(charge.registration_id, current);
+    }
+    if (charges.length < PAGE) break;
+  }
+  return totals;
+}
+
 export function RegistrationCashOperations({
   db, tournament, timeZone, titles, mode, revision, preferredPair, canPost, canConfirm, canCreateCharge, canSearchDocument, openCash,
 }: Props) {
   const [pairs, setPairs] = useState<Pair[]>();
+  const [cashTotals, setCashTotals] = useState<Map<string, CashTotals>>();
   const [category, setCategory] = useState('');
   const [state, setState] = useState('');
   const [query, setQuery] = useState('');
@@ -80,12 +124,20 @@ export function RegistrationCashOperations({
     const request = new AbortController();
     setLoading(true);
     setError('');
-    void loadPairs(db,tournament,canSearchDocument,request.signal)
-      .then(rows => { if (!request.signal.aborted) setPairs(rows); })
+    void Promise.all([
+      loadPairs(db,tournament,canSearchDocument,request.signal),
+      cash ? loadCashTotals(db,tournament,request.signal) : undefined,
+    ])
+      .then(([rows, totals]) => {
+        if (!request.signal.aborted) {
+          setPairs(rows);
+          setCashTotals(totals);
+        }
+      })
       .catch(failure => { if (!request.signal.aborted) setError(textOf(failure)); })
       .finally(() => { if (!request.signal.aborted) setLoading(false); });
     return () => request.abort();
-  },[db,tournament,revision,refresh,canSearchDocument]);
+  },[db,tournament,revision,refresh,canSearchDocument,cash]);
 
   const all = pairs ?? [];
   const active = all.filter(pair => ACTIVE.has(pair.status));
@@ -97,7 +149,10 @@ export function RegistrationCashOperations({
   }
   const search = fold(query.trim());
   const document = canSearchDocument ? normDoc(query) : null;
-  const rows = all.filter(pair => (!category || pair.category_id === category) && (!state || pair.status === state)
+  const cashStatus = (pair: Pair) => cash && cashTotals && !error && ACTIVE.has(pair.status)
+    ? cashState(cashTotals.get(pair.id)) : undefined;
+  const rows = all.filter(pair => (!category || pair.category_id === category)
+    && (!state || (cashStatus(pair) ?? pair.status) === state)
     && (!search || fold(pairName(pair)).includes(search) || fold(pair.code).includes(search)
       || members(pair).some(person => person.code?.toLowerCase() === search || (document && (person.doc_norm === document
         || (/^\d+$/.test(document) && person.doc_norm?.replace(/^[VE]/,'') === document))))));
@@ -132,9 +187,10 @@ export function RegistrationCashOperations({
         <Field label="Filtrar por categoría"><select className="input" value={category} onChange={event => {setCategory(event.target.value);setLimit(24);}}>
           <option value="">Todas</option>{[...titles].map(([id,title]) => <option key={id} value={id}>{title}</option>)}
         </select></Field>
-        <Field label="Estado de inscripción"><select className="input" value={state} onChange={event => {setState(event.target.value);setLimit(24);}}>
+        <Field label={cash ? 'Estado en Caja' : 'Estado de inscripción'}><select className="input" value={state} onChange={event => {setState(event.target.value);setLimit(24);}}>
           <option value="">Todos</option>{Object.entries(REG_LABEL).map(([id,label]) =>
-            <option key={id} value={id}>{cash && id==='PAGADA' ? 'Pagado' : label}</option>)}
+            <option key={id} value={id}>{cash ? CASH_LABEL[id as keyof typeof CASH_LABEL] ?? label : label}</option>)}
+          {cash && <><option value="SIN_CARGO">{CASH_LABEL.SIN_CARGO}</option><option value="SIN_SALDO">{CASH_LABEL.SIN_SALDO}</option></>}
         </select></Field>
       </div>
     </Card>
@@ -151,19 +207,23 @@ export function RegistrationCashOperations({
     {pairs && <p className="text-sm text-white/65">{rows.length} {rows.length===1 ? 'inscripción visible' : 'inscripciones visibles'}</p>}
     {pairs && !loading && !rows.length && <Card>Sin parejas para esta búsqueda.</Card>}
     <div className="grid gap-3 md:grid-cols-2">
-      {rows.slice(0,limit).map(pair => <Card key={pair.id} className="min-w-0 space-y-3 !p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="text-sm text-white/65">{titles.get(pair.category_id)} · <span className="font-mono">{pair.code}</span></p>
-          {cash && pair.status==='PAGADA' ? <PaidBadge /> : <Chip tone={REG_TONE[pair.status]}>{REG_LABEL[pair.status]}</Chip>}
-        </div>
-        <p className="break-words font-semibold">{pairName(pair) || 'Integrantes pendientes'}</p>
-        {pair.seed !== null && !cash && <p className="text-sm text-white/65">Cabeza de serie {pair.seed}</p>}
-        {cash ? <button type="button" className="btn-ghost btn-sm" aria-pressed={selected===pair.id} onClick={() => setSelected(pair.id)}>
-          <Banknote size={15} aria-hidden="true" /> Ver cuenta
-        </button> : openCash && <button type="button" className="btn-ghost btn-sm" onClick={() => openCash(pair.id)}>
-          <Banknote size={15} aria-hidden="true" /> Abrir en Caja
-        </button>}
-      </Card>)}
+      {rows.slice(0,limit).map(pair => {
+        const status = cashStatus(pair);
+        return <Card key={pair.id} className="min-w-0 space-y-3 !p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-sm text-white/65">{titles.get(pair.category_id)} · <span className="font-mono">{pair.code}</span></p>
+            {status ? <CashBadge state={status} /> : (!cash || !ACTIVE.has(pair.status)) &&
+              <Chip tone={REG_TONE[pair.status]}>{REG_LABEL[pair.status]}</Chip>}
+          </div>
+          <p className="break-words font-semibold">{pairName(pair) || 'Integrantes pendientes'}</p>
+          {pair.seed !== null && !cash && <p className="text-sm text-white/65">Cabeza de serie {pair.seed}</p>}
+          {cash ? <button type="button" className="btn-ghost btn-sm" aria-pressed={selected===pair.id} onClick={() => setSelected(pair.id)}>
+            <Banknote size={15} aria-hidden="true" /> Ver cuenta
+          </button> : openCash && <button type="button" className="btn-ghost btn-sm" onClick={() => openCash(pair.id)}>
+            <Banknote size={15} aria-hidden="true" /> Abrir en Caja
+          </button>}
+        </Card>;
+      })}
     </div>
     {rows.length>limit && <button type="button" className="btn-ghost" onClick={() => setLimit(value => value+24)}>Ver más ({rows.length-limit})</button>}
   </div>;
@@ -215,6 +275,11 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
   const rate = ledger?.rate ?? null;
   const disabled = busy || loading || !!loadError;
   const balance = ledger?.charges.reduce((sum,c) => sum+c.balance_usd_cents,0) ?? 0;
+  const credited = ledger?.charges.reduce((sum,c) => sum+c.paid_usd_cents,0) ?? 0;
+  const ledgerState = ledger && !loading && !loadError && ACTIVE.has(pair.status)
+    ? cashState(ledger.charges.length ? {
+      charged: ledger.charges.reduce((sum,c) => sum+c.amount_usd_cents,0), paid: credited, due: balance,
+    } : undefined) : undefined;
   const currency = METHOD_CURRENCY[method];
   const requiresReference = REFERENCE.has(method);
   const isCash = !requiresReference;
@@ -279,9 +344,9 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="h-display min-w-0 break-words text-lg">{pairName(pair) || pair.code}</h3>
-            {pair.status==='PAGADA' && <PaidBadge />}
+            {ledgerState && <CashBadge state={ledgerState} />}
           </div>
-          <p className="text-sm text-white/65">{title} · {pair.code}{pair.status!=='PAGADA' && ` · ${REG_LABEL[pair.status]}`}</p>
+          <p className="text-sm text-white/65">{title} · {pair.code}{!ACTIVE.has(pair.status) && ` · ${REG_LABEL[pair.status]}`}</p>
         </div>
         <button type="button" className="btn-ghost btn-sm" onClick={close} disabled={busy}>Cerrar cuenta</button>
       </div>
@@ -326,11 +391,15 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
         <div className="space-y-2">
           <h4 className="font-semibold">Pagos de pareja</h4>
           {!ledger.payments.length && <p className="text-sm text-white/65">Aún no hay pagos vinculados.</p>}
+          {credited===0 && ledger.payments.some(payment => payment.status==='CONFIRMADO') &&
+            <p className="text-sm text-warn">Hay un pago confirmado visible. Revisa su acreditación a esta pareja.</p>}
           <ul className="divide-y divide-white/10">{ledger.payments.map(payment => <li key={payment.id} className="space-y-2 py-3">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div><p>{METHOD_LABEL[payment.method] ?? payment.method} · {money(payment.amount_minor,payment.currency)}</p>
                 <p className="break-words text-xs text-white/65">{date.format(new Date(payment.created_at))}{payment.reference && ` · Ref. ${payment.reference}`}</p></div>
-              <Chip tone={payment.status==='CONFIRMADO'?'ok':payment.status==='REPORTADO'?'warn':'mute'}>{payment.status}</Chip>
+              <Chip tone={payment.status==='CONFIRMADO'?'ok':payment.status==='REPORTADO'?'warn':'mute'}>
+                {payment.status==='REPORTADO' ? 'Por confirmar' : payment.status}
+              </Chip>
             </div>
             {canConfirm && payment.targeted && payment.status==='REPORTADO' && (
               pendingConfirm===payment.id ? <div className="flex flex-wrap items-center gap-2">
