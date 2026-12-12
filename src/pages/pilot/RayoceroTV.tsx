@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { ChevronLeft, ChevronRight, Maximize, Pause, Play, Tv } from 'lucide-react';
 import { standings, type RRResult } from '../../engine/roundrobin';
 import { validateMatch, type Ruleset, type SetScore } from '../../engine/scoring';
@@ -8,6 +8,7 @@ import { dateKey, fmtDateLong, fmtTime12 } from '../../lib/time';
 import { Logo } from '../../ui/kit';
 import { OfficialResultCard, readOfficialResults, type OfficialResult } from './OfficialResults';
 import { TV_HIGHLIGHTS } from './rayoceroTVHighlights';
+import { finalesValencia, TarjetaFinal, type FinalValencia } from './FinalesValencia';
 import './RayoceroTV.css';
 
 interface Game {
@@ -18,13 +19,18 @@ interface Game {
   sets: SetScore[]; starts_at: string | null; actual_end: string | null;
 }
 interface Category { id: string; name: string; rules: Ruleset }
-interface Feed { name: string; tz: string; as_of: string; categories: Category[]; matches: Game[]; official?: OfficialResult[] }
+interface AgendaOficial {
+  starts_at: string; court_no: number; category_label: string; phase_label: string;
+  home_label: string | null; away_label: string | null;
+}
+interface Feed { agendaOficial?: AgendaOficial[]; name: string; tz: string; as_of: string; categories: Category[]; matches: Game[]; official?: OfficialResult[] }
 type Result = { id: string; version: string; time: number; game: Game } |
   { id: string; version: string; time: number; official: OfficialResult };
 
 interface Board {
+  final?: FinalValencia;
   id: string; title: string; subtitle: string; duration: number;
-  games?: Game[]; results?: Result[]; agenda?: boolean; now?: number;
+  franjas?: AgendaOficial[]; games?: Game[]; results?: Result[]; agenda?: boolean; now?: number;
   highlights?: readonly string[];
   table?: ReturnType<typeof standings>; names?: Map<string, string>;
 }
@@ -95,7 +101,7 @@ function fixtureKey(category: string, phase: string, home: string | null, away: 
   return JSON.stringify([category, normalized(phase), ...[key(home),key(away)].sort()]);
 }
 
-function makeBoards(feed: Feed, code: string) {
+function makeBoards(feed: Feed, code: string, previewFinals: boolean) {
   const serverTime = Date.parse(feed.as_of);
   const now = Number.isFinite(serverTime) ? serverTime : Date.now();
   const today = dateKey(now, feed.tz);
@@ -160,13 +166,21 @@ function makeBoards(feed: Feed, code: string) {
       agendaByDay.set(day,rows);
     }
   }
-  const nextDay = [...agendaByDay.keys()].filter(day => day > today).sort()[0];
+  const usaAgendaOficial = code.trim().toUpperCase() === 'FVP1-VALENCIA-2026';
+  const franjas = (feed.agendaOficial ?? []).filter(row => Date.parse(row.starts_at) >= now);
+  const diasAgenda = usaAgendaOficial ? new Set(franjas.map(row => dayOf(row.starts_at))) : new Set(agendaByDay.keys());
+  const nextDay = [...diasAgenda].filter(day => day > today).sort()[0];
   const latestResult = [...resultsByDay.keys()].filter(day => day < today).sort().at(-1);
-  const day = live.length || agendaByDay.has(today) || resultsByDay.has(today) ? today : nextDay ?? latestResult ?? today;
+  const day = live.length || diasAgenda.has(today) || resultsByDay.has(today) ? today : nextDay ?? latestResult ?? today;
   const dateLabel = fmtDateLong(day);
   const agenda = (agendaByDay.get(day) ?? []).sort((a,b) =>
     Date.parse(a.starts_at ?? '') - Date.parse(b.starts_at ?? '') || a.number-b.number);
-  const agendaBoards: Board[] = chunks(agenda,4).map((games,index) => ({
+  const agendaBoards: Board[] = usaAgendaOficial
+    ? chunks(franjas.filter(row => dayOf(row.starts_at) === day), 4).map((rows,index) => ({
+        id: `agenda-oficial-${day}-${index}`, title: 'Próximos partidos', subtitle: dateLabel,
+        franjas: rows, duration: UPCOMING_DURATION,
+      }))
+    : chunks(agenda,4).map((games,index) => ({
     id: `agenda-${day}-${index}`, title: 'Próximos partidos',
     subtitle: dateLabel, games, agenda: true, now, duration: UPCOMING_DURATION,
   }));
@@ -186,6 +200,11 @@ function makeBoards(feed: Feed, code: string) {
     ...resultBoards,
     ...highlightBoards,
     ...agendaBoards,
+    ...(code.trim().toUpperCase() === 'FVP1-VALENCIA-2026' && (today === '2026-12-13' || previewFinals)
+      ? finalesValencia.filter(final => final.visible).map(final => ({
+          id: `final-valencia-${final.id}`, title: final.categoria ? `Final · ${final.categoria}` : `Final · Espacio ${final.id}`,
+          subtitle: 'Domingo, 13 de diciembre', duration: 8_000, final,
+        })) : []),
   ];
   for (const category of feed.categories) {
     const groups = new Map<string, { label: string; games: Game[] }>();
@@ -224,6 +243,10 @@ function makeBoards(feed: Feed, code: string) {
         boards.push({id:`${id}:${page}`,title:category.name,subtitle:`${group.label} · Clasificación provisional`,table,names,duration:DEFAULT_DURATION});
       }
     }
+  }
+  if (previewFinals && code.trim().toUpperCase() === 'FVP1-VALENCIA-2026') {
+    const finals = boards.filter(board => board.final);
+    if (finals.length) return finals;
   }
   return boards;
 }
@@ -284,15 +307,21 @@ export default function RayoceroTV({ db }: { db: SupabaseClient }) {
       if(busy || request.signal.aborted) return;
       busy=true;
       try {
-        const [{ data, error }, official] = await Promise.all([
+        const [{ data, error }, official, calendario] = await Promise.all([
           db.rpc('courts_tv',{p_code:code}).abortSignal(request.signal),
           readOfficialResults(db, { p_code: code }, request.signal),
+          code.trim().toUpperCase() === 'FVP1-VALENCIA-2026'
+            ? db.from('courts_valencia_calendar')
+              .select('starts_at,court_no,category_label,phase_label,home_label,away_label')
+              .eq('tournament_id','51fa8b3c-b17d-4842-ba2d-8740ebfda0ff').is('result_label',null)
+              .order('starts_at').order('court_no').limit(1000).abortSignal(request.signal).returns<AgendaOficial[]>()
+            : null,
         ]);
         if(request.signal.aborted) return;
         if(error) { setIssue(error.code==='PGRST202' ? 'La pantalla TV requiere la migración 020.' : 'Sin conexión. Reintentando…'); return; }
         const current = data as Feed | null;
-        setFeed(previous => current && { ...current, official: official.unavailable ? previous?.official : official.rows });
-        setIssue(official.unavailable ? 'Resultados oficiales temporalmente sin actualizar.' : '');
+        setFeed(previous => current && { ...current, agendaOficial: calendario?.error ? previous?.agendaOficial : calendario?.data ?? [], official: official.unavailable ? previous?.official : official.rows });
+        setIssue([official.unavailable && 'Resultados oficiales temporalmente sin actualizar.', calendario?.error && 'Agenda oficial temporalmente sin actualizar.'].filter(Boolean).join(' '));
       } catch {
         if(!request.signal.aborted) setIssue('Sin conexión. Reintentando…');
       } finally { busy=false; }
@@ -302,7 +331,9 @@ export default function RayoceroTV({ db }: { db: SupabaseClient }) {
     return ()=>{ request.abort(); window.clearInterval(timer); };
   },[db,code]);
 
-  const boards=useMemo(()=>feed ? makeBoards(feed,code) : [],[feed,code]);
+  const [query] = useSearchParams();
+  const previewFinals = query.get('preview') === 'finales';
+  const boards=useMemo(()=>feed ? makeBoards(feed,code,previewFinals) : [],[feed,code,previewFinals]);
   const total = boards.length;
   const index = Math.max(0,boards.findIndex(item => item.id === selectedBoard));
   const board = boards[index];
@@ -371,7 +402,15 @@ export default function RayoceroTV({ db }: { db: SupabaseClient }) {
             <button type="button" className="btn-ghost btn-sm" aria-label="Pantalla siguiente" onClick={()=>step(1)}><ChevronRight size={18} aria-hidden="true" /></button>
           </nav>}
         </div>
-        {(board.results || board.games) && <div className="rayocero-tv-grid">
+        {board.final && <TarjetaFinal key={board.final.id} final={board.final} />}
+        {(board.results || board.games || board.franjas) && <div className="rayocero-tv-grid">
+          {board.franjas?.map(row => <article key={row.starts_at + '/' + row.court_no}
+            className="rayocero-tv-result rayocero-tv-game rounded-2xl border border-white/10 bg-white/5">
+            <p className="rayocero-tv-result-meta font-semibold"><span>{row.category_label} · {row.phase_label} · Cancha {row.court_no}</span>
+              <time className="text-lime" dateTime={row.starts_at}>{fmtTime12(Date.parse(row.starts_at), feed?.tz ?? 'America/Caracas')}</time></p>
+            <div className="rayocero-tv-side font-semibold">{row.home_label || 'Pareja por definir'}</div>
+            <div className="rayocero-tv-side font-semibold">{row.away_label || 'Pareja por definir'}</div>
+          </article>)}
           {board.results?.map(row => 'official' in row
             ? <OfficialResultCard key={row.id} result={row.official} timeZone={feed?.tz ?? 'America/Caracas'} tv />
             : <GameCard key={row.id} game={row.game} title={titles.get(row.game.category_id)} timeZone={feed?.tz} result />)}
