@@ -139,3 +139,53 @@ export function gameState(pa: number, pb: number, mode: GameMode): { label: [str
   }
   return { label: [names[pa] as string, names[pb] as string], winner: null };
 }
+
+// Manual FVP 2026/27, cap. 4.3, pág. 4. Activación explícita por normativa de categoría.
+export type FvpMode = 'FVP75' | 'FVP60' | 'FVP1';
+export type FvpScoreInput =
+  | { status:'VALIDADO'; sets: readonly SetScore[] }
+  | { status:'WALKOVER'; winner:'A'|'B' };
+
+export function fvpResult(mode:FvpMode, input:FvpScoreInput) {
+  if (!['FVP1','FVP75','FVP60'].includes(mode)) throw new Error('Normativa FVP desconocida.');
+  const first = mode === 'FVP1';
+  const pointMode = first ? 'STAR_POINT' as const : 'GOLDEN' as const;
+  const rules:Ruleset = {id:mode, name:mode, sport:'PADEL', setsToWin:2, gamesPerSet:6, tiebreakAt:6,
+    decider:first?'SET':'MATCH_TIEBREAK', matchTiebreakPoints:10,
+    // validateMatch sólo comprueba parciales. El tanteo punto a punto usa fvpGame.
+    gameMode:'GOLDEN'};
+  let sets:SetScore[];
+  if (input.status==='WALKOVER') {
+    if (input.winner!=='A' && input.winner!=='B') throw new Error('Indica la pareja ganadora del WO.');
+    sets=Array.from({length:2},()=>input.winner==='A'?{a:6,b:0}:{a:0,b:6});
+  } else if (input.status==='VALIDADO') {
+    sets=input.sets.map(s=>({...s}));
+  } else throw new Error('Resultado sin validar.');
+  const result=validateMatch(rules,sets);
+  if (!result.complete || !result.winner) throw new Error(result.errors.join(' ') || 'Partido incompleto.');
+  const mtb=sets.find(s=>s.mtb);
+  if (mtb) {
+    if (mtb.a>mtb.b) result.gamesA++; else result.gamesB++;
+  }
+  return {...result,winner:result.winner,sets,status:input.status,pointMode};
+}
+
+/** Primera requiere el número de ventajas establecido por el árbitro. Sin dictamen se detiene en 40 iguales. */
+export function fvpGame(mode:FvpMode, points:readonly ('A'|'B')[], ruling?:{advantages:number;reference:string}) {
+  if (!['FVP1','FVP75','FVP60'].includes(mode)) throw new Error('Normativa FVP desconocida.');
+  if (ruling && (!Number.isSafeInteger(ruling.advantages)||ruling.advantages<1||!ruling.reference.trim()))
+    throw new Error('Dictamen arbitral inválido.');
+  let a=0,b=0;
+  let winner:'A'|'B'|null=null;
+  const pending=()=>mode==='FVP1' && !ruling && a===3 && b===3;
+  const deciding=()=>a===b && a>=3 && (mode!=='FVP1'||(!!ruling && a===3+ruling.advantages));
+  for (const side of points) {
+    if (winner || (side!=='A' && side!=='B')) throw new Error('Secuencia de puntos inválida.');
+    if (pending()) throw new Error('Falta el dictamen de Star Point.');
+    const last=deciding();
+    if(side==='A')a++;else b++;
+    if(last || (Math.max(a,b)>=4 && Math.abs(a-b)>=2)) winner=side;
+  }
+  return {a,b,winner,requiresRuling:pending(),decidingPoint:!winner&&deciding(),
+    receiverChoosesSide:mode!=='FVP1'&&!winner&&deciding(),reference:ruling?.reference};
+}

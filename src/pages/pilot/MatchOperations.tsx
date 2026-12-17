@@ -475,7 +475,12 @@ function Calendar({ db, arrivalRevision, data, tournament, titles, roles, editab
     <Modal open={!!detail} onClose={() => { if (!savingScore) setDetailId(''); }} title={detail?.orderEntry ? 'Partido del orden oficial' : `Ficha del partido #${detail?.number ?? ''}`} wide>
       {detail?.orderEntry && <div className="space-y-3"><p>{detail.category_id} · {detail.round_name}</p>
         <p>{detail.home_label} vs. {detail.away_label}</p><p>{detail.orderEntry.result_label || 'Programado'}</p>
-        {canEdit && movable(detail, roles) && <button className="btn-lime" disabled={disabled}
+        {tournament.id === VALENCIA_ID && dateKey(Date.parse(detail.orderEntry.source_at), 'America/Caracas') === '2026-12-13'
+          && !['FINALIZADO', 'ARCHIVADO'].includes(tournament.status)
+          && roles.some(role => can(role, 'result.record', 'PADEL')) &&
+          <OfficialScoreEditor key={detail.id + '/' + detail.orderEntry.move_version} db={db} entry={detail.orderEntry}
+            disabled={disabled || savingScore} onSaving={setSavingScore} onSaved={refreshResult} />}
+        {canEdit && movable(detail, roles) && <button className="btn-lime" disabled={disabled || savingScore}
           onClick={() => { setDetailId(''); selectMatch(detail); }}>Mover horario</button>}</div>}
       {detail && !detail.orderEntry && <MatchDetails key={detail.id} db={db} match={detail} tournament={tournament} arrival={arrivals?.byMatch.get(detail.id)}
         category={titles.get(detail.category_id)} court={data.courts.find(court => court.id === detail.court_id)?.name}
@@ -543,6 +548,63 @@ function ScheduleMatch({ match, arrival, title, time, editable, disabled, select
   return <button type="button" aria-label={`Ver ficha del partido #${match.number}`}
     draggable={editable && !disabled} onDragStart={editable ? beginDrag : undefined} onDragEnd={endDrag} onClick={select}
     className={`${className} hover:border-lime ${editable && !disabled ? 'cursor-grab active:cursor-grabbing' : ''}`}>{content}</button>;
+}
+
+function OfficialScoreEditor({ db, entry, disabled, onSaving, onSaved }: {
+  db: SupabaseClient; entry: OrderEntry; disabled: boolean;
+  onSaving: (saving: boolean) => void; onSaved: () => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [score, setScore] = useState('');
+  const [error, setError] = useState('');
+  const [saved, setSaved] = useState(false);
+  const inFlight = useRef(false);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (disabled || inFlight.current) return;
+    inFlight.current = true;
+    onSaving(true);
+    setError('');
+    try {
+      const result = await db.rpc('courts_save_valencia_order_score', {
+        p_tournament: VALENCIA_ID, p_source_at: entry.source_at, p_source_court: entry.source_court,
+        p_version: entry.move_version, p_score: score,
+      });
+      if (result.error) throw new Error(result.error.message);
+      setEditing(false);
+      setSaved(true);
+      onSaved();
+    } catch (failure) {
+      setError(errorText(failure));
+    } finally {
+      inFlight.current = false;
+      onSaving(false);
+    }
+  }
+
+  if (!editing) return <div className="space-y-2">
+    {saved && <p role="status" className="text-lime">Marcador guardado en Resultados.</p>}
+    <button className="btn-lime btn-sm" type="button" disabled={disabled} onClick={() => {
+      setScore(entry.result_label ?? ''); setEditing(true); setSaved(false); setError('');
+    }}>{entry.result_label ? 'Editar marcador' : 'Cargar marcador'}</button>
+  </div>;
+
+  return <form onSubmit={submit} className="space-y-2">
+    <fieldset disabled={disabled} className="space-y-2">
+      <Field label="Marcador por sets (local - visitante)">
+        <input className="input" required maxLength={64} value={score} placeholder="6-4 | 3-6 | 10-8"
+          onChange={event => setScore(event.target.value)} />
+      </Field>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="btn-ghost btn-sm" onClick={() => setScore('^ : WO')}>Gana local por WO</button>
+        <button type="button" className="btn-ghost btn-sm" onClick={() => setScore('WO : ^')}>Gana visitante por WO</button>
+      </div>
+      {error && <p role="alert" className="text-bad">{error}</p>}
+      <button type="submit" className="btn-lime btn-sm">Guardar marcador</button>
+      <button type="button" className="btn-ghost btn-sm" onClick={() => setEditing(false)}>Cancelar</button>
+    </fieldset>
+  </form>;
 }
 
 function MatchDetails({ db, match, tournament, arrival, category, court, canSeeContacts, scoreRoles, canScore, onSavingScore, onScoreSaved, onMove, disabled }: {

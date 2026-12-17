@@ -21,6 +21,7 @@ interface KitRequest { player_id: string; shirt_size: string }
 interface DeskData {
   players: Participant[]; arrivals: Map<string, string>; deliveries: Delivery[];
   received: Map<string, Delivery>;
+  sizesUnavailable:boolean;
   requestedSizes: Map<string, string>;
 }
 const PAGE = 100;
@@ -52,7 +53,13 @@ async function pages<T>(request: (from: number, to: number) => PromiseLike<{ dat
 async function load(db: SupabaseClient, tournament: string, mode: Mode, signal: AbortSignal): Promise<DeskData> {
   const playerFields = mode === 'mesa' ? 'id,code,first_name,last_name,doc_id,phone' : 'id,code,first_name,last_name';
   const deliveryFields = mode === 'kits' ? 'id,player_id,at,reversed_at,shirt_size,note' : 'id,player_id,at,reversed_at';
-  const [registrations, arrivals, deliveries, requests] = await Promise.all([
+  async function loadSizes():Promise<Record<string,string>|null>{
+    try{
+      const {data,error}=await db.rpc('rc041b_kit_sizes',{p_tournament:tournament}).abortSignal(signal);
+      return error || !data ? null : data;
+    }catch{return null;}
+  }
+  const [registrations, arrivals, deliveries, requests, sizes] = await Promise.all([
     pages((from, to) => db.from('registrations').select(`id,category_id,code,status,registration_players(players(${playerFields}))`, { count: 'exact' })
       .eq('tournament_id', tournament).order('id').range(from, to).abortSignal(signal).returns<Registration[]>(), signal),
     pages((from, to) => db.from('check_ins').select('id,player_id,at', { count: 'exact' })
@@ -61,6 +68,7 @@ async function load(db: SupabaseClient, tournament: string, mode: Mode, signal: 
       .eq('tournament_id', tournament).order('id').range(from, to).abortSignal(signal).returns<Delivery[]>(), signal),
     mode === 'kits' ? pages((from, to) => db.from('courts_kit_requests').select('player_id,shirt_size', { count: 'exact' })
       .eq('tournament_id', tournament).order('player_id').range(from, to).abortSignal(signal).returns<KitRequest[]>(), signal) : [],
+    loadSizes(),
   ]);
   const roster = new Map<string, Participant>();
   const playerStatuses = new Set(['CANCELADA', 'RETIRADA']);
@@ -78,11 +86,23 @@ async function load(db: SupabaseClient, tournament: string, mode: Mode, signal: 
     players: [...roster.values()].filter(player => player.entries.some(entry => !playerStatuses.has(entry.status))
       || delivered.has(player.id) || arrived.has(player.id)).sort((a, b) => name(a).localeCompare(name(b), 'es')),
     arrivals: arrived, deliveries: deliveries.sort((a, b) => b.at.localeCompare(a.at)), received: delivered,
-    requestedSizes: new Map(requests.map(row => [row.player_id,row.shirt_size])),
+    sizesUnavailable:sizes===null,
+    requestedSizes: new Map([...Object.entries(sizes??{}), ...requests.filter(row=>row.shirt_size?.trim()).map(row => [row.player_id,row.shirt_size] as [string,string])]),
   };
 }
 
-export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles, revision, canManageStock: canReverseDelivery }: {
+const accountStates = {
+  PAGADA:'Pagada', GRATUITA:'Gratuita', PARCIAL:'Pago parcial', PENDIENTE:'Pago pendiente',
+  REVISAR_CARGO:'Falta el cargo', REVISAR:'Revisar cuenta', EN_REVISION:'Pago por verificar'
+};
+type Account = { id:string; code:string; name:string; state:keyof typeof accountStates;
+  fee:number; paid:number; due:number; reported:number; proofs:number };
+type DeskStatement = {arrival:'new'|'already'|'manual'|'closed'; items:Account[]};
+const currency = new Intl.NumberFormat('es-VE',{style:'currency',currency:'USD'});
+const money = (value:number) => currency.format(value/100);
+
+export function DeskKitOperations({ openCash, readOnly=false, db, mode, tournament, timeZone, rule, titles, revision, canManageStock: canReverseDelivery }: {
+  openCash?:(id:string)=>void; readOnly?:boolean;
   db: SupabaseClient; mode: Mode; tournament: string; timeZone: string; rule: KitRule;
   titles: ReadonlyMap<string, string>; revision: number; canManageStock: boolean;
 }) {
@@ -96,6 +116,8 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
   const [filter, setFilter] = useState(mode === 'kits' ? 'queue' : 'all');
   const [limit, setLimit] = useState(24);
   const [historyLimit, setHistoryLimit] = useState(20);
+  const [statement,setStatement]=useState<DeskStatement>();
+  const [checking,setChecking]=useState(false);
   const [selected, setSelected] = useState('');
   const [shirtSize, setShirtSize] = useState('');
   const [kitNote, setKitNote] = useState('');
@@ -150,19 +172,50 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
       || (!!telephone && normPhone(person.phone) === telephone);
   });
 
-  function selectPlayer(id: string) {
+  async function inspect(person: Participant, qr?: string) {
+    if (kit || inFlight.current) return;
+    inFlight.current=true;
+    setChecking(true);
+    setStatement(undefined);
+    setPending(true);
+    setNotice(undefined);
+    try {
+      const {data:result,error}=await db.rpc('rc041_desk',{
+        p_tournament:tournament,p_player:person.id,p_code:readOnly ? null : qr ?? null,
+      });
+      if(error) throw new Error(error.code==='PGRST202' ? 'Falta instalar Mesa 04.1 en Supabase.' : error.message);
+      if(!Array.isArray(result?.items) || !result.items.length) throw new Error('Consulta de saldo incompleta.');
+      setStatement(result);
+      if(result.arrival==='new' || result.arrival==='already'){
+        setNotice({error:false,message:result.arrival==='new' ? 'Llegada registrada por QR.' : 'Llegada ya registrada.'});
+        if(!data?.arrivals.has(person.id)) setRetry(n=>n+1);
+      }
+    } catch(error) {
+      setNotice({error:true,message:errorText(error)+' Actualiza el saldo antes de cobrar.'});
+    } finally {
+      inFlight.current=false;
+      setChecking(false);
+      setPending(false);
+    }
+  }
+
+  function selectPlayer(id: string, qr?:string) {
+    if (inFlight.current) return;
+    setStatement(undefined);
     setSelected(id);
     const suggested = kit ? data?.requestedSizes.get(id) : undefined;
     setShirtSize(suggested && SHIRT_SIZES.includes(suggested) ? suggested : '');
     setKitNote('');
     setNotice(undefined);
+    const person=players.find(p=>p.id===id);
+    if(!kit && person && eligibleEntry(person)) void inspect(person,qr);
   }
 
   function lookupCode(raw: string) {
     const code = raw.trim().toLowerCase().replace(/^rayocero:/, '');
     const exact = players.filter(p => p.code.toLowerCase() === code);
     if (exact.length === 1 && exact[0]) {
-      selectPlayer(exact[0].id);
+      selectPlayer(exact[0].id,/^rayocero:/i.test(raw.trim()) ? raw.trim() : undefined);
       setQuery('');
     } else {
       setQuery(raw);
@@ -209,7 +262,7 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
   }
 
   async function save(person: Participant) {
-    if (!data || disabled || inFlight.current || !eligibleEntry(person) || (kit && kitNote.trim().length > KIT_NOTE_LIMIT)) return;
+    if ((!kit && readOnly) || !data || disabled || inFlight.current || !eligibleEntry(person) || (kit && kitNote.trim().length > KIT_NOTE_LIMIT)) return;
     if (kit ? (!data.arrivals.has(person.id) || data.received.has(person.id)) : data.arrivals.has(person.id)) return;
     inFlight.current = true;
     setPending(true);
@@ -243,7 +296,7 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
           <span className="grid size-11 shrink-0 place-items-center rounded-xl bg-lime/15 text-lime"><ModuleIcon size={22} aria-hidden="true" /></span>
           <div className="min-w-0">
             <h2 className="h-display text-2xl sm:text-4xl">{kit ? 'Entrega de kits' : 'Mesa técnica'}</h2>
-            <p className="mt-1 text-sm text-white/75">{kit ? `${RULE_LABEL[rule]} · Un kit por jugador` : 'Busca al jugador o escanea su QR para registrar la llegada.'}</p>
+            <p className="mt-1 text-sm text-white/75">{kit ? `${RULE_LABEL[rule]} · Un kit por jugador` : 'El QR registra la llegada si todas las inscripciones están solventes. La búsqueda permite revisar cada saldo.'}</p>
           </div>
         </div>
         <button type="button" className="btn-ghost btn-sm min-h-11 w-full sm:w-auto" disabled={pending || loading} onClick={() => setRetry(value => value + 1)}>
@@ -252,6 +305,7 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
       </div>
       {loading && <p role="status" className="text-sm text-white/65">Cargando padrón…</p>}
       {loadError && <p role="alert" className="text-sm text-bad">{loadError}</p>}
+      {data?.sizesUnavailable && <p role="status" className="text-sm text-warn">No se pudieron consultar las tallas del perfil. Verifica la talla antes de entregar.</p>}
       {!player && feedback}
     </Card>
     {data && <>
@@ -318,8 +372,8 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
             <button type="button" className="btn-ghost btn-sm min-h-11 w-full sm:w-auto" onClick={() => selectPlayer(person.id)}>
               <Gift size={14} aria-hidden="true" /> Revisar entrega
             </button>}
-          {!kit && eligibleEntry(person) && !data.arrivals.has(person.id) &&
-            <button type="button" className="btn-ghost btn-sm" disabled={disabled} onClick={() => void save(person)}>
+          {!kit && !readOnly && eligibleEntry(person) && !data.arrivals.has(person.id) &&
+            <button type="button" className="btn-ghost btn-sm" disabled={disabled} onClick={() => selectPlayer(person.id)}>
               <Check size={14} aria-hidden="true" /> Registrar llegada
             </button>}
         </div>)}
@@ -354,13 +408,39 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
         </div>
         <p className="text-sm text-white/65">{[player.code, player.doc_id, player.phone].filter(Boolean).join(' · ')}</p>
         {data.arrivals.has(player.id) && <p className="text-sm text-white/65">Llegada {date.format(new Date(data.arrivals.get(player.id)!))}</p>}
+        {!kit && eligibleEntry(player) && <section className="space-y-3" aria-label="Saldo de la pareja">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-bold">Cuenta de la pareja</h3>
+            <button type="button" className="btn-ghost btn-sm min-h-11" disabled={disabled} onClick={()=>void inspect(player)}>Actualizar saldo</button>
+          </div>
+          {checking && <p role="status">Consultando saldo y llegada…</p>}
+          {statement?.items.map(item=>{
+            const clear=item.state==='PAGADA'||item.state==='GRATUITA';
+            const review=item.state.startsWith('REVISAR')||item.reported>0||item.proofs>0;
+            return <article key={item.id} className={'space-y-2 rounded-xl border p-3 text-sm '+(clear?'border-lime/40 bg-lime/5':'border-red-400/50 bg-red-500/10')}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <strong>{item.name} · {item.code}</strong>
+                <Chip tone={clear?'ok':'warn'}>{accountStates[item.state]}</Chip>
+              </div>
+              {item.state!=='REVISAR_CARGO' && <>
+                <p className="text-white/75">Cargo {money(item.fee)} · Acreditado {money(item.paid)}</p>
+                <p className="text-lg font-bold">Saldo {money(item.due)}</p>
+              </>}
+              {item.reported>0 && <p>Reportado sin acreditar · {money(item.reported)}</p>}
+              {item.proofs>0 && <p>Capturas sin vincular al pago · {item.proofs}</p>}
+              {openCash && <button type="button" className="btn-ghost min-h-11 w-full" disabled={pending}
+                onClick={()=>openCash(item.id)}>{readOnly||clear?'Ver cuenta':review?'Revisar en Caja':'Cobrar en Caja'}</button>}
+            </article>;
+          })}
+          <p className="text-xs text-white/75">{readOnly ? 'Torneo en modo consulta.' : 'La llegada solo registra asistencia. El pago y la habilitación deportiva se verifican por separado.'}</p>
+        </section>}
         <ul className="space-y-2">
           {player.entries.map(entry => <li key={entry.id} className="rounded-xl bg-white/5 px-3 py-2 text-sm">
             {titles.get(entry.category_id) ?? 'Categoría'} · {REG_LABEL[entry.status]}
           </li>)}
         </ul>
-        {kit && <p className="rounded-xl border border-white/15 bg-white/5 p-3 text-sm text-white/75">
-          Talla solicitada <strong className="text-white">{sizeLabel(requestedSize)}</strong>
+        {(kit || requestedSize) && <p className="rounded-xl border border-white/15 bg-white/5 p-3 text-sm text-white/75">
+          Welcome Kit · Talla solicitada <strong className="text-white">{sizeLabel(requestedSize)}</strong>
         </p>}
         {kit && selectedDelivery && <div className="rounded-xl border border-white/15 bg-white/5 p-3">
           <h3 className="mb-2 font-semibold">Detalle de entrega</h3>
@@ -384,12 +464,12 @@ export function DeskKitOperations({ db, mode, tournament, timeZone, rule, titles
           </fieldset>
         </>}
         {feedback}
-        {(!kit || !selectedDelivery) && <button type="button" className="btn-lime min-h-11 w-full sm:w-auto" onClick={() => void save(player)}
+        {(kit ? !selectedDelivery : !readOnly && !data.arrivals.has(player.id) && !['already','new'].includes(statement?.arrival ?? '')) && <button type="button" className="btn-lime min-h-11 w-full sm:w-auto" onClick={() => void save(player)}
           disabled={disabled || !eligibleEntry(player) || (kit
             ? !data.arrivals.has(player.id) || kitNote.trim().length > KIT_NOTE_LIMIT
             : data.arrivals.has(player.id))}>
           {kit ? <Gift size={15} aria-hidden="true" /> : <Check size={15} aria-hidden="true" />}
-          {pending ? 'Guardando…' : kit ? 'Entregar kit' : 'Registrar llegada'}
+          {checking ? 'Consultando…' : pending ? 'Guardando…' : kit ? 'Entregar kit' : 'Registrar llegada manual'}
         </button>}
       </div>}
     </Modal>

@@ -26,6 +26,7 @@ interface Payment {
 }
 interface Ledger { charges: Charge[]; payments: Payment[]; rate: number | null }
 interface Props {
+  tournamentCode?: string;
   db: SupabaseClient; tournament: string; timeZone: string; titles: ReadonlyMap<string, string>;
   mode: 'parejas' | 'caja'; revision: number; preferredPair?: string; canPost: boolean; canConfirm: boolean; canCreateCharge?: boolean;
   canSearchDocument: boolean;
@@ -37,9 +38,9 @@ const CASH_LABEL = {
   SIN_CARGO: 'Sin cargo', SIN_SALDO: 'Sin saldo', CONFIRMADA_SIN_PAGO: 'Pendiente de acreditar',
   PAGO_PARCIAL: 'Pago parcial', PAGADA: 'Pagado',
 } as const;
-const METHODS = ['EFECTIVO_USD','EFECTIVO_VES','PAGO_MOVIL','TRANSFERENCIA','ZELLE'] as const;
+const METHODS = ['EFECTIVO_USD','EFECTIVO_VES','PAGO_MOVIL','TRANSFERENCIA','ZELLE','OTRO'] as const;
 type CashMethod = typeof METHODS[number];
-const REFERENCE = new Set<Method>(['PAGO_MOVIL','TRANSFERENCIA','ZELLE']);
+const REFERENCE = new Set<Method>(['PAGO_MOVIL','TRANSFERENCIA','ZELLE','OTRO']);
 const PAGE = 100;
 const fold = (s: string) => s.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
 const personName = (p: Person) => `${p.first_name} ${p.last_name}`.trim();
@@ -106,7 +107,7 @@ async function loadCashTotals(db: SupabaseClient, tournament: string, signal: Ab
 }
 
 export function RegistrationCashOperations({
-  db, tournament, timeZone, titles, mode, revision, preferredPair, canPost, canConfirm, canCreateCharge, canSearchDocument, openCash,
+  db, tournament, tournamentCode, timeZone, titles, mode, revision, preferredPair, canPost, canConfirm, canCreateCharge, canSearchDocument, openCash,
 }: Props) {
   const [pairs, setPairs] = useState<Pair[]>();
   const [cashTotals, setCashTotals] = useState<Map<string, CashTotals>>();
@@ -119,6 +120,19 @@ export function RegistrationCashOperations({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const cash = mode === 'caja';
+  useEffect(()=>{
+    if(!cash)return;
+    const update=()=>{if(!document.hidden)setRefresh(v=>v+1);};
+    const timer=window.setInterval(update,45000);
+    document.addEventListener('visibilitychange',update);
+    return ()=>{window.clearInterval(timer);document.removeEventListener('visibilitychange',update);};
+  },[cash,tournament]);
+  const accounts=useAccounts03(db,tournament,true,cash,revision+refresh);
+  const [proofsOnly,showProofs]=useState(false);
+  const byReg=new Map(accounts.items.filter(x=>x.registration).map(x=>[x.registration!,x]));
+  const pending=accounts.items.filter(x=>x.state==='pending');
+  const countProofs=(id:string)=>byReg.get(id)?.proofs.filter(f=>f.status==='En revisión').length??0;
+
 
   useEffect(() => {
     const request = new AbortController();
@@ -148,21 +162,21 @@ export function RegistrationCashOperations({
     playerCategories.set(player.id, categories);
   }
   const search = fold(query.trim());
-  const document = canSearchDocument ? normDoc(query) : null;
+  const searchDoc = canSearchDocument ? normDoc(query) : null;
   const cashStatus = (pair: Pair) => cash && cashTotals && !error && ACTIVE.has(pair.status)
     ? cashState(cashTotals.get(pair.id)) : undefined;
-  const rows = all.filter(pair => (!category || pair.category_id === category)
+  const rows = all.filter(pair => (!cash||!proofsOnly||countProofs(pair.id)>0) && (!category || pair.category_id === category)
     && (!state || (cashStatus(pair) ?? pair.status) === state)
     && (!search || fold(pairName(pair)).includes(search) || fold(pair.code).includes(search)
-      || members(pair).some(person => person.code?.toLowerCase() === search || (document && (person.doc_norm === document
-        || (/^\d+$/.test(document) && person.doc_norm?.replace(/^[VE]/,'') === document))))));
+      || members(pair).some(person => person.code?.toLowerCase() === search || (searchDoc && (person.doc_norm === searchDoc
+        || (/^\d+$/.test(searchDoc) && person.doc_norm?.replace(/^[VE]/,'') === searchDoc))))));
   const selectedPair = all.find(pair => pair.id === selected);
   function exportRows() {
     // Los nombres de origen pueden empezar por caracteres interpretados como fórmulas.
     const literal = (value: string) => /^[\s]*[=+@\-]/.test(value) ? "'" + value : value;
-    downloadText('parejas-valencia.csv', toCsv([
-      ['Código','Categoría','Pareja','Estado','Cabeza de serie'],
-      ...rows.map(pair => [pair.code,titles.get(pair.category_id) ?? '',pairName(pair),REG_LABEL[pair.status],pair.seed ?? '']
+    downloadText('parejas-'+(tournamentCode||tournament).replace(/[^a-z0-9_-]/gi,'-')+'.csv', toCsv([
+      ['Torneo','Código','Categoría','Pareja','Estado','Cabeza de serie'],
+      ...rows.map(pair => [tournamentCode||tournament,pair.code,titles.get(pair.category_id) ?? '',pairName(pair),REG_LABEL[pair.status],pair.seed ?? '']
         .map(value => typeof value === 'string' ? literal(value) : value)),
     ]));
   }
@@ -200,7 +214,21 @@ export function RegistrationCashOperations({
       <Stat label="En varias categorías" value={[...playerCategories.values()].filter(ids => ids.size>1).length} />
       <Stat label="Lista de espera" value={all.filter(pair => pair.status==='LISTA_ESPERA').length} />
     </div>}
-    {cash && selectedPair && <PairLedger key={selectedPair.id} db={db} tournament={tournament} pair={selectedPair}
+    {cash&&accounts.problem&&<p role="alert" className="text-warn">{accounts.problem}</p>}
+    {cash&&<div className="space-y-3">
+      <details className="rounded-2xl border border-white/15 p-4">
+        <summary className="cursor-pointer font-semibold">Cuentas provisionales · {pending.length}</summary>
+        <p className="my-2 text-sm text-white/70">Revisa la inscripción en Parejas antes de acreditar en Caja.</p>
+        {pending.map(x=><details key={x.id} className="border-t border-white/10 py-3">
+          <summary className="cursor-pointer break-words">{x.category} · {x.names} · {money(x.fee)} · {x.proofs.length} comprobantes</summary>
+          <AccountPanel03 db={db} tournament={tournament} desk account={x} zone={accounts.zone} refresh={()=>setRefresh(v=>v+1)}/>
+        </details>)}
+      </details>
+      <button type="button" className={proofsOnly?'btn-lime':'btn-ghost'} aria-pressed={proofsOnly} onClick={()=>{showProofs(v=>!v);setLimit(24);}}>
+        {proofsOnly?'Mostrar todas':'Solo cuentas con comprobantes por revisar'} · {all.filter(p=>countProofs(p.id)>0).length}
+      </button>
+    </div>}
+    {cash && selectedPair && <PairLedger account={byReg.get(selectedPair.id)} key={selectedPair.id} db={db} tournament={tournament} pair={selectedPair}
       title={titles.get(selectedPair.category_id)} timeZone={timeZone} revision={revision+refresh}
       canPost={canPost && !error} canConfirm={canConfirm && !error} canCreateCharge={!!canCreateCharge && !error}
       onChange={() => setRefresh(value => value+1)} close={() => setSelected('')} />}
@@ -216,6 +244,8 @@ export function RegistrationCashOperations({
               <Chip tone={REG_TONE[pair.status]}>{REG_LABEL[pair.status]}</Chip>}
           </div>
           <p className="break-words font-semibold">{pairName(pair) || 'Integrantes pendientes'}</p>
+          {cash&&cashTotals?.has(pair.id)&&<p className={cashTotals.get(pair.id)!.due>0?'text-bad font-semibold':'text-lime'}>Saldo · {money(cashTotals.get(pair.id)!.due)}</p>}
+          {cash&&countProofs(pair.id)>0&&<p className="text-warn">Comprobantes por revisar · {countProofs(pair.id)}</p>}
           {pair.seed !== null && !cash && <p className="text-sm text-white/65">Cabeza de serie {pair.seed}</p>}
           {cash ? <button type="button" className="btn-ghost btn-sm" aria-pressed={selected===pair.id} onClick={() => setSelected(pair.id)}>
             <Banknote size={15} aria-hidden="true" /> Ver cuenta
@@ -234,8 +264,33 @@ function parseMinor(value: string) {
   return match ? Number(match[1])*100 + Number((match[2] ?? '').padEnd(2,'0')) : 0;
 }
 
-function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, canConfirm, canCreateCharge, onChange, close }: {
-  db: SupabaseClient; tournament: string; pair: Pair; title?: string; timeZone: string; revision: number;
+type CashDetail04 = {id:string; payer:string; coverage:'individual'|'both'; hasImage:boolean};
+
+function Capture04({db,tournament,registration,payment}:{db:SupabaseClient;tournament:string;registration:string;payment:string}){
+  const [open,setOpen]=useState(false);
+  const [src,setSrc]=useState('');
+  const [error,setError]=useState(false);
+  useEffect(()=>{
+    if(!open)return;
+    const ctrl=new AbortController();
+    setError(false);setSrc('');
+    void (async()=>{
+      try {
+        const {data,error}=await db.rpc('rc04_cash',{p_tournament:tournament,p_registration:registration,p_op:'image',p_data:{payment}}).abortSignal(ctrl.signal);
+        if(error||!/^data:image\/(jpeg|png);base64,/.test(data?.image??''))throw new Error();
+        if(!ctrl.signal.aborted)setSrc(data.image);
+      }catch{if(!ctrl.signal.aborted)setError(true);}
+    })();
+    return ()=>ctrl.abort();
+  },[db,open,tournament,registration,payment]);
+  return <div className="space-y-2">
+    <button type="button" className="btn-ghost min-h-11" aria-expanded={open} onClick={()=>setOpen(v=>!v)}>{open?'Ocultar captura':'Ver captura del pago'}</button>
+    {open&&(error?<p role="alert">No se pudo consultar la captura.</p>:src?<img className="max-h-96 w-full rounded-xl object-contain" alt="Captura del pago registrado" src={src}/>:<p role="status">Cargando captura…</p>)}
+  </div>;
+}
+
+function PairLedger({ db, tournament, account, pair, title, timeZone, revision, canPost, canConfirm, canCreateCharge, onChange, close }: {
+  account?:Account03;db: SupabaseClient; tournament: string; pair: Pair; title?: string; timeZone: string; revision: number;
   canPost: boolean; canConfirm: boolean; canCreateCharge: boolean; onChange: () => void; close: () => void;
 }) {
   const [initialAmount,setInitialAmount] = useState('');
@@ -245,12 +300,45 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
   const [loadError,setLoadError] = useState('');
   const [feedback,setFeedback] = useState<{text:string; error:boolean}>();
   const [pendingConfirm,setPendingConfirm] = useState('');
-  const [payer,setPayer] = useState(members(pair)[0]?.id ?? '');
+  const partners=members(pair).sort((a,b)=>a.id.localeCompare(b.id));
+  const [payer,setPayer]=useState('');
+  const [coverage,setCoverage]=useState('');
+  const [capture,setCapture]=useState('');
+  const [captureError,setCaptureError]=useState('');
+  const [reading,setReading]=useState(false);
+  const [source,setSource]=useState<Proof03>();
+  const [details,setDetails]=useState<CashDetail04[]>([]);
+  const [detailError,setDetailError]=useState('');
+  const [ready04,setReady04]=useState(false);
+  const upload=useRef<HTMLInputElement>(null);
+  const reportBox=useRef<HTMLFormElement>(null);
+  const readId=useRef(0);
+  function clearCapture(){
+    readId.current++;setCapture('');setCaptureError('');setReading(false);setSource(undefined);
+    if(upload.current)upload.current.value='';
+  }
+  async function readCapture(file?:File){
+    clearCapture();
+    if(!file)return;
+    if(!['image/jpeg','image/png'].includes(file.type)||file.size>1000000){
+      setCaptureError('Selecciona una captura JPG o PNG de hasta 1 MB.');return;
+    }
+    const id=readId.current;
+    setReading(true);
+    try{
+      const url=await new Promise<string>((ok,fail)=>{
+        const reader=new FileReader();reader.onload=()=>ok(String(reader.result));reader.onerror=()=>fail();reader.readAsDataURL(file);
+      });
+      const image=new Image();image.src=url;await image.decode();
+      if(id===readId.current)setCapture(url);
+    }catch{if(id===readId.current)setCaptureError('No se pudo leer la imagen. Elige otra o quítala.');}
+    finally{if(id===readId.current)setReading(false);}
+  }
   const [method,setMethod] = useState<CashMethod>('EFECTIVO_USD');
   const [amount,setAmount] = useState('');
   const [reference,setReference] = useState('');
   const lock = useRef(false);
-  const attempt = useRef<{signature:string; id:string}>();
+  const attempt = useRef<{signature:string; id:string}|undefined>(undefined);
   const panel = useRef<HTMLElement>(null);
   const pairId = pair.id;
   useEffect(() => { panel.current?.focus(); },[]);
@@ -272,6 +360,17 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
     return () => request.abort();
   },[db,tournament,pairId,revision]);
 
+  useEffect(()=>{
+    const ctrl=new AbortController();
+    void (async()=>{
+      try{
+        const res=await db.rpc('rc04_cash',{p_tournament:tournament,p_registration:pairId,p_op:'list'}).abortSignal(ctrl.signal);
+        if(res.error||!Array.isArray(res.data))throw new Error();
+        if(!ctrl.signal.aborted){setDetails(res.data);setDetailError('');setReady04(true);}
+      }catch{if(!ctrl.signal.aborted)setDetailError('No se pudo verificar Caja 04. Comprueba la migración y los permisos antes de registrar pagos.');}
+    })();
+    return ()=>ctrl.abort();
+  },[db,tournament,pairId,revision]);
   const rate = ledger?.rate ?? null;
   const disabled = busy || loading || !!loadError;
   const balance = ledger?.charges.reduce((sum,c) => sum+c.balance_usd_cents,0) ?? 0;
@@ -286,7 +385,20 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
   const minor = parseMinor(amount);
   const approx = currency==='USD' ? minor : rate ? Math.round(minor*1_000_000/rate) : 0;
   const cleanRef = requiresReference ? reference.trim() : '';
-  const validPayment = Number.isSafeInteger(minor) && minor > 0 && minor <= 1_000_000_000_000
+  const both=coverage==='both';
+  const charged=ledger?.charges.reduce((sum,c)=>sum+c.amount_usd_cents,0)??0;
+  const share=(i:number)=>Math.min(balance,i===0?Math.ceil(charged/2):Math.floor(charged/2));
+  function suggest(usd:number,m:CashMethod){
+    const n=METHOD_CURRENCY[m]==='USD'?usd:rate?Math.round(usd*rate/1_000_000):0;
+    return n>0?(n/100).toFixed(2):'';
+  }
+  function selectCoverage(value:string){
+    setCoverage(value);
+    setPayer(value==='both'?source?.payer??'':value);
+    if(!source)setAmount(value?suggest(value==='both'?balance:share(partners.findIndex(p=>p.id===value)),method):'');
+  }
+  const validPayment = ready04 && !reading && !captureError && !detailError && !!coverage && partners.some(p=>p.id===payer)
+    && (both?partners.length===2:coverage===payer) && (!source||source.payer===payer) && Number.isSafeInteger(minor) && minor > 0 && minor <= 1_000_000_000_000
     && approx > 0 && approx <= balance && !!payer && (!requiresReference || !!cleanRef);
   const date = new Intl.DateTimeFormat('es-VE',{timeZone,dateStyle:'short',timeStyle:'short'});
 
@@ -297,7 +409,7 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
     setFeedback(undefined);
     try {
       const {error} = await db.rpc(rpc,{p_tournament:tournament,...params});
-      if (error) throw new Error(rpc==='courts_create_initial_pair_charge' && ['PGRST202','42883'].includes(error.code)
+      if (error) throw new Error(rpc==='rc04_cash' && ['PGRST202','42883'].includes(error.code) ? 'Verifica la instalación del SQL de Caja 04.' : rpc==='courts_create_initial_pair_charge' && ['PGRST202','42883'].includes(error.code)
         ? 'Aplica la migración 018 para crear el cargo inicial.' : error.message);
       setFeedback({text:success,error:false});
       return true;
@@ -314,11 +426,13 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
   async function report(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!canPost || !ACTIVE.has(pair.status) || !validPayment || disabled || lock.current) return;
-    const signature=JSON.stringify([payer,method,minor,cleanRef]);
+    const signature=JSON.stringify([pairId,payer,coverage,method,minor,cleanRef,source?.id,capture,currency==='VES'?rate:null]);
     if (attempt.current?.signature!==signature) attempt.current={signature,id:crypto.randomUUID()};
-    if (await act('courts_report_pair_payment',{
-      p_registration:pairId,p_payer:payer,p_method:method,p_amount:minor,p_reference:cleanRef || null,p_request:attempt.current.id,p_expected_rate:currency==='VES' ? rate : null,
+    if (await act('rc04_cash',{
+      p_registration:pairId,p_op:'report',p_data:{payer,coverage:both?'both':'individual',method,amount:minor,
+        reference:cleanRef||null,request:attempt.current.id,rate:currency==='VES'?rate:null,image:capture||null,proof:source?.id??null},
     },isCash ? 'Efectivo registrado y acreditado al saldo de la pareja.' : 'Pago reportado. El saldo se acredita al confirmar.')) {
+      clearCapture();setCoverage('');setPayer('');
       setAmount('');
       setReference('');
       attempt.current=undefined;
@@ -343,7 +457,7 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="h-display min-w-0 break-words text-lg">{pairName(pair) || pair.code}</h3>
+            <h3 className="h-display min-w-0 break-words text-lg">{partners.map(personName).join(" / ") || pair.code}</h3>
             {ledgerState && <CashBadge state={ledgerState} />}
           </div>
           <p className="text-sm text-white/65">{title} · {pair.code}{!ACTIVE.has(pair.status) && ` · ${REG_LABEL[pair.status]}`}</p>
@@ -368,19 +482,66 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
           </Field>
           <button type="submit" className="btn-ghost btn-sm" disabled={disabled || !validInitialCharge}>Crear cargo</button>
         </form>}
-        {canPost && ACTIVE.has(pair.status) && balance>0 && <form onSubmit={report} className="space-y-3 rounded-xl border border-white/10 p-3">
+        {account&&<AccountPanel03 db={db} tournament={tournament} account={account} zone={timeZone} desk refresh={onChange}
+          prefill={!canPost||disabled||!ACTIVE.has(pair.status)?undefined:p=>{
+            if(ledger.payments.some(y=>y.status!=='RECHAZADO'&&y.reference?.trim().toUpperCase()===p.reference.trim().toUpperCase())){
+              setFeedback({error:true,text:'La referencia ya figura en Caja. Revisa el pago existente.'});return;
+            }
+            clearCapture();setSource(p);setCoverage('');setPayer(p.payer);
+            reportBox.current?.scrollIntoView({block:'center'});
+            setMethod(p.method==='BINANCE'?'OTRO':p.method);setAmount((p.amount/100).toFixed(2));setReference(p.reference);
+            setFeedback({error:false,text:'Comprobante vinculado. Selecciona a quién cubre antes de reportar.'});
+          }}/>}
+        {detailError&&<p role="alert" className="text-warn">{detailError}</p>}
+        {canPost && ACTIVE.has(pair.status) && balance>0 && <form ref={reportBox} onSubmit={report} className="space-y-3 rounded-xl border border-white/10 p-3">
           <h4 className="font-semibold">Registrar un pago</h4>
-          <fieldset disabled={disabled} className="grid gap-3 sm:grid-cols-2">
-            <Field label="Pagador"><select className="input" required value={payer} onChange={event => setPayer(event.target.value)}>
-              <option value="">Seleccionar</option>{members(pair).map(person => <option key={person.id} value={person.id}>{personName(person)}</option>)}
+          <fieldset disabled={disabled} className="grid min-w-0 gap-3 sm:grid-cols-2">
+            <fieldset className="min-w-0 sm:col-span-2">
+              <legend className="mb-2 text-sm font-semibold">Pagador · ¿a quién cubre este pago?</legend>
+              <div className="grid min-w-0 gap-2 md:grid-cols-3">
+                {[...partners.map((p,i)=>({value:p.id,label:'Pago partner '+(i+1),name:personName(p),amount:share(i)})),
+                  ...(partners.length===2?[{value:'both',label:'Pago de ambos',name:'Saldo de la pareja',amount:balance}]:[])].map(item=>
+                  <label key={item.value} className={'grid min-w-0 cursor-pointer gap-1 rounded-2xl border p-3 focus-within:ring-2 focus-within:ring-lime '+(coverage===item.value?'border-lime bg-lime/10':'border-white/20 bg-white/5')+(source&&item.value!==source.payer&&item.value!=='both'?' opacity-40':'')}>
+                    <span className="flex items-center gap-2 text-sm font-semibold">
+                      <input type="radio" name="coverage" required value={item.value} checked={coverage===item.value} disabled={!!source&&item.value!==source.payer&&item.value!=='both'} className="accent-lime" onChange={()=>selectCoverage(item.value)}/>
+                      {item.label}
+                    </span>
+                    <span className="break-words text-sm text-white/75">{item.name}</span>
+                    <strong className="text-lime tabular-nums">{money(item.amount)}</strong>
+                  </label>)}
+              </div>
+              <p className="mt-2 text-xs text-white/70">Importes sugeridos según el cargo y el saldo. Puedes editar el monto. Cada operación se aplica una vez a la cuenta de la pareja.</p>
+            </fieldset>
+            {both&&<Field label="¿Quién realizó el pago?"><select className="input" required value={payer} disabled={!!source} onChange={e=>setPayer(e.target.value)}>
+              <option value="">Selecciona al pagador</option>{partners.map(p=><option key={p.id} value={p.id}>{personName(p)}</option>)}
+            </select></Field>}
+            <Field label="Método"><select className="input" value={method} disabled={!!source} onChange={event=>{
+              const m=event.target.value as CashMethod;setMethod(m);setReference('');
+              setAmount(coverage?suggest(both?balance:share(partners.findIndex(p=>p.id===coverage)),m):'');
+            }}>
+              {METHODS.map(item => <option key={item} value={item}>{item==='OTRO'?'Binance · Otro USD':METHOD_LABEL[item]}</option>)}
             </select></Field>
-            <Field label="Método"><select className="input" value={method} onChange={event => {setMethod(event.target.value as CashMethod);setAmount('');setReference('');}}>
-              {METHODS.map(item => <option key={item} value={item}>{METHOD_LABEL[item]}</option>)}
-            </select></Field>
-            <Field label={`Monto en ${currency==='VES'?'bolívares':'USD'}`}><input className="input" inputMode="decimal" required value={amount} onChange={event => setAmount(event.target.value)} /></Field>
-            {requiresReference && <Field label="Referencia"><input className="input" maxLength={80} required
+            <Field label={`Monto en ${currency==='VES'?'bolívares':'USD'}`}><input className="input" inputMode="decimal" required readOnly={!!source} value={amount} onChange={event => setAmount(event.target.value)} /></Field>
+            {requiresReference && <Field label="Referencia"><input className="input" maxLength={80} required readOnly={!!source}
               value={reference} onChange={event => setReference(event.target.value)} /></Field>}
+            <div className="min-w-0 space-y-2 rounded-2xl border border-dashed border-white/25 bg-white/5 p-3 sm:col-span-2">
+              {source?<p className="break-words text-sm text-lime">Captura del jugador vinculada · {source.name} · Ref. {source.reference}</p>:<>
+                <label className="block text-sm font-semibold">Subir captura de pago <span className="font-normal text-white/70">· Opcional</span>
+                  <input type="file" ref={upload} className="input mt-2 min-h-11 min-w-0 max-w-full file:mr-3 file:rounded-full file:border-0 file:bg-lime file:px-3 file:py-1 file:text-ink"
+                    accept="image/jpeg,image/png" onChange={e=>void readCapture(e.currentTarget.files?.[0])}/>
+                </label>
+                <p className="text-xs text-white/70">JPG o PNG · Máximo 1 MB</p>
+              </>}
+              {reading&&<p role="status">Comprobando imagen…</p>}
+              {captureError&&<p role="alert" className="text-warn">{captureError}</p>}
+              {capture&&<img className="max-h-60 w-full rounded-xl object-contain" src={capture} alt="Vista previa de la captura de pago"/>}
+              {(capture||source||captureError||reading)&&<button type="button" className="btn-ghost min-h-11" onClick={()=>{
+                if(source){setAmount('');setReference('');setPayer('');setCoverage('');}
+                clearCapture();
+              }}>{source?'Desvincular y limpiar':'Quitar captura'}</button>}
+            </div>
           </fieldset>
+          {method==='OTRO'&&<p className="text-sm text-warn">Binance se reporta como Otro USD con referencia. Si Caja no admite el método, conserva el comprobante para revisión.</p>}
           {currency==='VES' && <p className="text-sm text-white/65">{rate ? `Tasa ${(rate/1_000_000).toLocaleString('es-VE')} Bs./USD · Equivalente estimado ${money(approx)}` : 'Falta configurar una tasa vigente de bolívares.'}</p>}
           {approx>balance && <p className="text-sm text-warn">El importe supera el saldo de la pareja.</p>}
           {isCash && <p className="text-sm text-white/75">El efectivo se acredita de inmediato al saldo de la pareja.</p>}
@@ -393,7 +554,10 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
           {!ledger.payments.length && <p className="text-sm text-white/65">Aún no hay pagos vinculados.</p>}
           {credited===0 && ledger.payments.some(payment => payment.status==='CONFIRMADO') &&
             <p className="text-sm text-warn">Hay un pago confirmado visible. Revisa su acreditación a esta pareja.</p>}
-          <ul className="divide-y divide-white/10">{ledger.payments.map(payment => <li key={payment.id} className="space-y-2 py-3">
+          <ul className="divide-y divide-white/10">{ledger.payments.map(payment => {
+            const detail=details.find(d=>d.id===payment.id);
+            const index=partners.findIndex(p=>p.id===detail?.payer);
+            return <li key={payment.id} className="space-y-2 py-3">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div><p>{METHOD_LABEL[payment.method] ?? payment.method} · {money(payment.amount_minor,payment.currency)}</p>
                 <p className="break-words text-xs text-white/65">{date.format(new Date(payment.created_at))}{payment.reference && ` · Ref. ${payment.reference}`}</p></div>
@@ -401,6 +565,8 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
                 {payment.status==='REPORTADO' ? 'Por confirmar' : payment.status}
               </Chip>
             </div>
+            {detail&&<p className="text-sm text-white/80">{detail.coverage==='both'?'Pago de ambos':index>=0?'Pago partner '+(index+1):'Pago individual'} · {index>=0?personName(partners[index]):'Pagador histórico'}</p>}
+            {detail?.hasImage&&<Capture04 db={db} registration={pairId} tournament={tournament} payment={payment.id}/>}
             {canConfirm && payment.targeted && payment.status==='REPORTADO' && (
               pendingConfirm===payment.id ? <div className="flex flex-wrap items-center gap-2">
                 <span className="text-sm text-white/65">Acreditar {money(payment.usd_equiv_cents)} a esta pareja</span>
@@ -410,9 +576,376 @@ function PairLedger({ db, tournament, pair, title, timeZone, revision, canPost, 
                 <button type="button" className="btn-ghost btn-sm" disabled={busy} onClick={() => setPendingConfirm('')}>Volver</button>
               </div> : <button type="button" className="btn-ghost btn-sm" disabled={disabled} onClick={() => setPendingConfirm(payment.id)}>Revisar para confirmar</button>
             )}
-          </li>)}</ul>
+          </li>;})}</ul>
         </div>
       </>}
     </Card>
   </section>;
+}
+
+
+type Slot03={start:string;end:string;courts:string[]};
+type Proof03={id:string;name:string;payer:string;method:'PAGO_MOVIL'|'TRANSFERENCIA'|'ZELLE'|'BINANCE';amount:number;reference:string;status:string};
+type Account03={id:string;names:string;category:string;state:string;registration:string|null;regState:string|null;code:string|null;fee:number;paid:number;
+  blocked:(Omit<Slot03,'courts'>&{mine:boolean;name:string})[]; proofs:Proof03[]};
+type Context03={db:SupabaseClient;tournament:string};
+const methods03={ZELLE:'Zelle',PAGO_MOVIL:'Pago Móvil',TRANSFERENCIA:'Transferencia',BINANCE:'Binance'};
+const currency03=(m:Proof03['method'])=>m==='ZELLE'||m==='BINANCE'?'USD':'VES';
+async function entry03(ctx:Context03,op:string,values:Record<string,unknown>={},signal?:AbortSignal) {
+  const req=ctx.db.rpc('rc03_entry',{p_t:ctx.tournament,p_op:op,p_data:values});
+  const {data,error}=await (signal?req.abortSignal(signal):req);
+  if(error||!data)throw new Error(error?.code==='P0001'?error.message:error?.code==='PGRST202'?'Falta instalar Inscripciones 03 en Supabase.':'No se pudo completar la consulta. Actualiza y verifica el estado.');
+  if(data.warning)throw new Error(data.warning);
+  return data;
+}
+function useAccounts03(db:SupabaseClient,tournament:string,desk:boolean,active:boolean,version:number){
+  const [items,setItems]=useState<Account03[]>([]);
+  const [zone,setZone]=useState('America/Caracas');
+  const [problem,setProblem]=useState('');
+  useEffect(()=>{
+    if(!active)return;
+    const ctrl=new AbortController();
+    let timer:number, loading=false;
+    async function read(){
+      if(loading||ctrl.signal.aborted)return;
+      window.clearTimeout(timer);
+      loading=true;
+      try{
+        if(!document.hidden){
+          const data=await entry03({db,tournament},desk?'desk':'mine',{},ctrl.signal);
+          if(!ctrl.signal.aborted){setItems(data.items);setZone(data.tz);setProblem('');}
+        }
+      }catch(e){if(!ctrl.signal.aborted)setProblem(textOf(e));}
+      finally{loading=false;if(!ctrl.signal.aborted)timer=window.setTimeout(read,30000);}
+    }
+    void read();document.addEventListener('visibilitychange',read);
+    return ()=>{ctrl.abort();window.clearTimeout(timer);document.removeEventListener('visibilitychange',read);};
+  },[db,tournament,desk,active,version]);
+  return {items,zone,problem};
+}
+function format03(s:string,tz:string,day=true){
+  return new Intl.DateTimeFormat('es-VE',{timeZone:tz,...(day?{day:'numeric',month:'short'} as const:{}),hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(s));
+}
+function Grid03({slots,zone,chosen,change}:{slots:Slot03[];zone:string;chosen:string[];change:(a:string[])=>void}){
+  const byDay=new Map<string,Slot03[]>();
+  for(const slot of slots){
+    const d=new Intl.DateTimeFormat('es-VE',{timeZone:zone,dateStyle:'full'}).format(new Date(slot.start));
+    if(!byDay.has(d))byDay.set(d,[]);
+    byDay.get(d)!.push(slot);
+  }
+  return <div className="space-y-2 rounded-2xl border border-white/15 p-3">
+    <h4 className="font-semibold">Mi disponibilidad · {chosen.length} franjas marcadas</h4>
+    <p className="text-sm text-white/75">Marca solo cuando <strong>no puedes jugar</strong>. Hora de sede · {zone}. Horarios orientativos, sujetos a programación.</p>
+    {!slots.length&&<p className="text-sm text-warn">Sin turnos disponibles en la agenda operativa.</p>}
+    {[...byDay].map(([day,turns],i)=><details key={day} open={i===0} className="rounded-xl bg-white/5 p-2">
+      <summary className="cursor-pointer py-2 text-sm">{day} · {turns.filter(x=>chosen.includes(x.start)).length} bloqueadas</summary>
+      <div className="grid gap-2 sm:grid-cols-2">{turns.map(x=>{
+        const selected=chosen.includes(x.start);
+        return <button type="button" key={x.start} aria-pressed={selected} className={'min-h-12 rounded-xl border p-2 text-left text-sm '+(selected?'border-bad bg-bad/15':'border-white/20')}
+          onClick={()=>change(selected?chosen.filter(v=>v!==x.start):[...chosen,x.start])}>
+          <strong>{format03(x.start,zone,false)} – {format03(x.end,zone,false)} {selected&&'· No puedo'}</strong>
+          <span className="block text-xs text-white/75">{x.courts.join(' · ')}</span>
+        </button>;
+      })}</div>
+    </details>)}
+    {!!chosen.length&&<button type="button" className="btn-ghost" onClick={()=>change([])}>Limpiar selección</button>}
+  </div>;
+}
+function Direct03({db,tournament,category,fee,done,existing}:Context03 & {category:string;fee:number;done:(msg:string)=>void;existing?:Account03}){
+  const [doc,setDoc]=useState('');
+  const [partner,setPartner]=useState<{name:string;tail:string;key:string}>();
+  const [grid,setGrid]=useState<{slots:Slot03[];tz:string}>();
+  const [chosen,choose]=useState<string[]>(existing?.blocked.filter(b=>b.mine).map(b=>b.start)??[]);
+  const [consent,setConsent]=useState(false);
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState('');
+  const [retry,setRetry]=useState(0);
+  useEffect(()=>{
+    const ctrl=new AbortController();
+    entry03({db,tournament},'slots',{category},ctrl.signal).then(g=>{
+      if(!ctrl.signal.aborted){
+        setGrid(g);
+        if(chosen.some(d=>!g.slots.some((x:Slot03)=>Date.parse(x.start)===Date.parse(d))))setError('Hay horarios que ya no están disponibles. Limpia la selección y revisa los nuevos turnos.');
+      }
+    }).catch(e=>{if(!ctrl.signal.aborted)setError(textOf(e));});
+    return ()=>ctrl.abort();
+  },[db,tournament,category,retry]);
+  async function send(op:'lookup'|'hours'|'enroll'){
+    if(busy)return;
+    setBusy(true);setError('');
+    try{
+      const data=await entry03({db,tournament},op,{category,doc,fee,key:partner?.key,consent,pair:existing?.id,blocked:chosen});
+      if(op==='lookup')setPartner(data);
+      else done(existing?'Disponibilidad guardada.':'Dupla enviada a revisión. Puedes adjuntar el comprobante en tu cuenta.');
+    }catch(e){setError(textOf(e));}finally{setBusy(false);}
+  }
+  return <fieldset disabled={busy} className="min-w-0 space-y-3">
+    {!existing&&<>
+      <Field label="Cédula de tu compañero"><input className="input" placeholder="V-12345678" maxLength={18} value={doc}
+        onChange={e=>{setDoc(e.target.value.toUpperCase());setPartner(undefined);setConsent(false);}}/></Field>
+      <button type="button" className="btn-ghost" disabled={!doc} onClick={()=>void send('lookup')}>Buscar compañero</button>
+      {partner&&<div className="rounded-2xl border border-lime/40 bg-lime/5 p-3">
+        <strong className="text-lime">{partner.name}</strong><p className="text-sm">Perfil activo · Documento •••{partner.tail}</p>
+        <label className="mt-3 block text-sm"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/> Mi compañero me autorizó a inscribir la pareja.</label>
+      </div>}
+    </>}
+    {grid&&<Grid03 slots={grid.slots} zone={grid.tz} chosen={chosen} change={choose}/>}
+    {error&&<p role="alert" className="text-warn">{error} <button type="button" className="underline" onClick={()=>{setError('');setGrid(undefined);setRetry(n=>n+1);}}>Actualizar horas</button></p>}
+    <button type="button" className="btn-lime" disabled={!grid||(!existing&&(!partner||!consent))} onClick={()=>void send(existing?'hours':'enroll')}>
+      {existing?'Guardar mi disponibilidad':'Inscribir pareja · '+money(fee)}
+    </button>
+  </fieldset>;
+}
+function AccountPanel03({db,tournament,account:x,zone,desk,refresh,prefill}:Context03 & {account:Account03;zone:string;desk:boolean;refresh:()=>void;prefill?:(p:Proof03)=>void}){
+  const [method,setMethod]=useState<Proof03['method']>('ZELLE');
+  const [amount,setAmount]=useState('');
+  const [ref,setRef]=useState('');
+  const [file,setFile]=useState<File>();
+  const [busy,setBusy]=useState(false);
+  const [msg,setMsg]=useState('');
+  const [preview,setPreview]=useState<{id:string;url:string}>();
+  const [key,setKey]=useState(0);
+  const due=Math.max(0,x.fee-x.paid);
+  const canPay=x.state==='pending'||['CONFIRMADA_SIN_PAGO','PAGO_PARCIAL'].includes(x.regState??'');
+  const minor=parseMinor(amount);
+  async function run(op:'upload'|'image'|'decline',proof?:string){
+    if(busy||op==='decline'&&!window.confirm('¿Devolver este comprobante sin acreditar dinero?'))return;
+    setBusy(true);setMsg('');setPreview(undefined);
+    try{
+      let image:string|undefined;
+      if(op==='upload'){
+        if(!file||!['image/png','image/jpeg'].includes(file.type)||file.size>1000000)throw new Error('Adjunta una captura JPG o PNG de hasta 1 MB.');
+        image=await new Promise<string>((ok,fail)=>{const r=new FileReader();r.onload=()=>ok(String(r.result));r.onerror=()=>fail(new Error('Revisa el archivo.'));r.readAsDataURL(file);});
+      }
+      const res=await entry03({db,tournament},op,{pair:x.id,proof,method,amount:minor,reference:ref,image});
+      if(op==='image'){setPreview({id:proof!,url:res.image});return;}
+      setMsg(op==='upload'?'Comprobante recibido. Caja debe validar el pago.':'Comprobante devuelto.');
+      setFile(undefined);setAmount('');setRef('');setKey(v=>v+1);refresh();
+    }catch(e){setMsg(textOf(e));}finally{setBusy(false);}
+  }
+  return <section className="min-w-0 space-y-3 rounded-2xl border border-white/15 bg-white/5 p-3">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <strong>{x.state==='pending'?'Cuenta provisional':'Estado de cuenta'}</strong>
+      <Chip tone={due?'warn':'ok'}>{x.regState==='LISTA_ESPERA'?'Lista de espera':due?'Saldo pendiente':'Sin saldo'}</Chip>
+    </div>
+    {!prefill&&<dl className="grid grid-cols-1 gap-2 sm:grid-cols-3">{[['Cargo',x.fee],['Acreditado',x.paid],['Saldo',due]].map(([k,v])=>
+      <div key={k} className="rounded-xl bg-black/25 p-3"><dt className="text-xs text-white/70">{k}</dt>
+      <dd className={'font-semibold tabular-nums '+(k==='Saldo'&&due?'text-bad':'')}>{money(Number(v))}</dd></div>)}</dl>}
+    {x.state==='pending'&&<p className="text-sm text-white/70">El cargo se formaliza al aprobar la inscripción con cupo. Las capturas no reducen el saldo.</p>}
+    {x.blocked.length>0&&<details><summary className="cursor-pointer py-2">Horarios no disponibles · {x.blocked.length}</summary>
+      {x.blocked.map(b=><p key={b.name+b.start} className="text-sm">{b.name} · {format03(b.start,zone)} – {format03(b.end,zone,false)}</p>)}</details>}
+    {x.proofs.some(p=>p.status==='En revisión'||p.status==='Reportado en Caja')&&<p className="text-sm text-warn">Hay pagos por validar. Comprueba las referencias antes de volver a pagar.</p>}
+    <h4 className="font-semibold">Comprobantes · {x.proofs.length}</h4>
+    {x.proofs.map(p=><div key={p.id} className="space-y-2 border-t border-white/15 pt-3 text-sm">
+      <p className="break-words">{p.name} · {methods03[p.method]} · {money(p.amount,currency03(p.method))}</p>
+      <p className="break-all">Ref. {p.reference} · {p.status}</p>
+      {desk&&<div className="flex flex-wrap gap-2">
+        <button type="button" disabled={busy} className="btn-ghost" onClick={()=>preview?.id===p.id?setPreview(undefined):void run('image',p.id)}>{preview?.id===p.id?'Ocultar':'Ver captura'}</button>
+        {p.status==='En revisión'&&<>
+          {prefill&&due>0&&<button className="btn-lime" type="button" onClick={()=>prefill(p)}>Usar datos en Caja</button>}
+          <button className="btn-ghost" type="button" disabled={busy} onClick={()=>void run('decline',p.id)}>Devolver</button>
+        </>}
+      </div>}
+      {preview?.id===p.id&&<img src={preview.url} className="max-h-96 w-full object-contain" alt="Comprobante de pago"/>}
+    </div>)}
+    {!desk&&canPay&&due>0&&<details className="rounded-xl border border-white/15 p-3">
+      <summary className="cursor-pointer py-2 font-semibold text-lime">Reportar mi pago</summary>
+      <fieldset disabled={busy} className="grid min-w-0 gap-3">
+        <p className="text-sm">Cada integrante puede enviar su parte. Si pagaste por ambos, envía un solo comprobante.</p>
+        <Field label="Método"><select className="input" value={method} onChange={e=>{setMethod(e.target.value as Proof03['method']);setAmount('');}}>
+          {Object.entries(methods03).map(([v,l])=><option key={v} value={v}>{l}</option>)}</select></Field>
+        {currency03(method)==='USD'&&<div className="flex flex-wrap gap-2">
+          <button type="button" className="btn-ghost" onClick={()=>setAmount((due/100).toFixed(2))}>Saldo completo</button>
+          <button type="button" className="btn-ghost" onClick={()=>setAmount((Math.min(due,Math.ceil(x.fee/2))/100).toFixed(2))}>Mi mitad</button>
+        </div>}
+        <Field label={'Monto en '+(currency03(method)==='USD'?'USD':'bolívares')}><input className="input" inputMode="decimal" value={amount} onChange={e=>setAmount(e.target.value)}/></Field>
+        <Field label="Referencia"><input className="input" maxLength={70} value={ref} onChange={e=>setRef(e.target.value)}/></Field>
+        <Field label="Captura JPG o PNG · hasta 1 MB"><input key={key} type="file" className="input min-w-0" accept="image/jpeg,image/png" onChange={e=>setFile(e.target.files?.[0])}/></Field>
+        <button className="btn-lime" type="button" disabled={!file||!minor||ref.trim().length<4||currency03(method)==='USD'&&minor>due} onClick={()=>void run('upload')}>{busy?'Enviando…':'Enviar comprobante'}</button>
+      </fieldset>
+    </details>}
+    {msg&&<p role="status" className="text-sm text-warn">{msg}</p>}
+  </section>;
+}
+
+interface EntryRequest {
+  id:string; names:string; category:string; receipt:boolean;
+  state:'invite'|'pending'|'accepted'|'rejected'; registration:RegStatus|null; code:string|null;
+}
+interface EntryData { enabled:boolean; open:boolean; active:boolean; items:EntryRequest[] }
+const entryLabel={invite:'Esperando compañero',pending:'En revisión',accepted:'Procesada',rejected:'Rechazada'};
+export function Enrollment({db,tournament,title,categories,admin=false,signedIn,onProfile,onChange}:{
+  db:SupabaseClient;tournament:string;title:string;categories:{id:string;name:string;sport:string;price_usd_cents:number}[];
+  admin?:boolean;signedIn:boolean;onProfile?:()=>void;onChange?:()=>void;
+}) {
+  const [data,setData]=useState<EntryData>();
+  const [category,setCategory]=useState('');
+  const [token,setToken]=useState('');
+  const [busy,setBusy]=useState(false);
+  const [msg,setMsg]=useState('');
+  const [error,setError]=useState('');
+  const [image,setImage]=useState<{id:string;src:string}>();
+  const [refresh,reload]=useState(0);
+  const lock=useRef(false);
+  const accounts=useAccounts03(db,tournament,admin,signedIn&&(admin||!!data?.active),refresh);
+  const [filter,setFilter]=useState('');
+  const [withReceipt,onlyReceipt]=useState(false);
+  const accountMap=new Map(accounts.items.map(x=>[x.id,x]));
+  const visible=(data?.items??[]).filter(r=>!admin||((!withReceipt||r.receipt||!!accountMap.get(r.id)?.proofs.some(f=>f.status!=='Devuelto'))&&fold(r.names+' '+categories.find(c=>c.id===r.category)?.name).includes(fold(filter.trim()))));
+  const options=categories.filter(c=>['PADEL','BEACH_TENNIS'].includes(c.sport));
+  useEffect(()=>{
+    if(!signedIn) return;
+    const request=new AbortController();
+    const check=()=>{if(!document.hidden&&!lock.current)void load();};
+    const timer=window.setInterval(check,45000);
+    document.addEventListener('visibilitychange',check);
+    async function load(){
+      try{
+        const res=await db.rpc('rc4_enroll',{p_t:tournament,p_op:admin?'queue':'read'}).abortSignal(request.signal);
+        if(res.error||!res.data) throw new Error();
+        if(!request.signal.aborted){setData(res.data as EntryData);setError('');}
+      }catch{if(!request.signal.aborted)setError('No pudimos consultar las inscripciones de este torneo.');}
+    }
+    void load();
+    return ()=>{request.abort();window.clearInterval(timer);document.removeEventListener('visibilitychange',check);};
+  },[signedIn,admin,tournament,db,refresh]);
+  async function perform(op:string,id?:string,file?:File){
+    if(lock.current) return;
+    if(op==='approve'&&!window.confirm('¿Verificaste la elegibilidad de ambos y el comprobante o pago en sede? Caja controla la acreditación.')) return;
+    if(['reject','cancel','disable'].includes(op)&&!window.confirm('¿Confirmas esta acción en '+title+'?'))return;
+    lock.current=true;setBusy(true);setError('');setMsg('');setImage(undefined);
+    try{
+      let receipt:string|undefined;
+      if(file){
+        if(file.size>1000000||!['image/jpeg','image/png'].includes(file.type))throw new Error('Selecciona un JPG o PNG de hasta 1 MB.');
+        receipt=await new Promise<string>((resolve,reject)=>{
+          const reader=new FileReader();
+          reader.onload=()=>resolve(String(reader.result));reader.onerror=()=>reject(new Error('No se pudo leer la imagen.'));
+          reader.readAsDataURL(file);
+        });
+      }
+      const res=await db.rpc('rc4_enroll',{p_t:tournament,p_op:op,p_id:id??null,p_image:receipt??null,p_c:category||null});
+      if(res.error)throw new Error(res.error.code==='P0001'||res.error.code==='23505'?res.error.message:'No se pudo guardar. Actualiza antes de volver a intentar.');
+      if(op==='receipt'){
+        if(!/^data:image\/(jpeg|png);base64,/.test(res.data?.image??''))throw new Error('Comprobante no disponible.');
+        setImage({id:id!,src:res.data.image});return;
+      }
+      if(op==='approve'||op==='reject'){
+        setMsg(op==='approve'?'Inscripción '+res.data.code+' · '+(REG_LABEL[res.data.status as RegStatus]??res.data.status):'Solicitud rechazada.');
+        onChange?.();
+      }else if(op==='join')setToken('');
+      setData(undefined);reload(v=>v+1);
+    }catch(e){setError(textOf(e));}finally{lock.current=false;setBusy(false);}
+  }
+  return <Card className="space-y-4">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h2 className="h-display text-xl">{admin?'Solicitudes de inscripción':'Inscripción de parejas'} · {title}</h2>
+      {signedIn&&<button type="button" className="btn-ghost btn-sm" disabled={busy} onClick={()=>{setData(undefined);setImage(undefined);reload(v=>v+1);}}>Actualizar</button>}
+    </div>
+    {!signedIn&&<button className="btn-lime" type="button" onClick={onProfile}>Inicia sesión o crea tu perfil</button>}
+    {error&&<p role="alert" className="text-bad">{error}</p>}
+    {msg&&<p role="status">{msg}</p>}
+    {signedIn&&!data&&!error&&<p role="status">Consultando solicitudes…</p>}
+    {signedIn&&accounts.problem&&<p role="alert" className="text-warn">{accounts.problem}</p>}
+    {signedIn&&data&&<>
+      {admin?<div className="space-y-2">
+        <button type="button" disabled={busy} className="btn-ghost" onClick={()=>void perform(data.enabled?'disable':'enable')}>
+          {data.enabled?'Pausar inscripciones en Rayocero':'Habilitar inscripciones en Rayocero'}</button>
+        <p>El estado del torneo y sus fechas también deben permitir inscripciones. Verifica la ficha federativa y solvencia por separado. Aprobar no acredita dinero.</p>
+        {data.open&&<StaffPair db={db} tournament={tournament} categories={options} refresh={()=>{setMsg("Dupla enviada a revisión.");reload(v=>v+1);}}/>}
+        <div className="grid grid-cols-2 gap-2"><Stat label="Por revisar" value={data.items.length}/><Stat label="Con captura" value={data.items.filter(r=>r.receipt).length}/></div>
+        <Field label="Buscar por pareja o categoría"><input className="input" type="search" value={filter} onChange={e=>setFilter(e.target.value)}/></Field>
+        <label className="block py-2"><input type="checkbox" checked={withReceipt} onChange={e=>onlyReceipt(e.target.checked)}/> Solo con comprobante</label>
+        {!visible.length&&<p>Sin solicitudes para este filtro.</p>}
+      </div>:!data.active?<button className="btn-lime" type="button" onClick={onProfile}>Completar mi perfil</button>
+        :!data.open?<p>La inscripción en línea no está abierta para este torneo.</p>
+        :!options.length?<p>No hay categorías de dobles configuradas.</p>:<fieldset disabled={busy} className="space-y-3">
+          <Field label="Categoría"><select className="input" value={category} onChange={e=>setCategory(e.target.value)}>
+            <option value="">Elige tu categoría</option>
+            {options.map(c=><option key={c.id} value={c.id}>{c.name} · {c.sport==='PADEL'?'Pádel':'Beach Tennis'} · {money(c.price_usd_cents)}</option>)}
+          </select></Field>
+          {category&&!data.items.some(r=>r.category===category&&r.state!=='rejected')&&
+            <Direct03 key={category} db={db} tournament={tournament} category={category} fee={options.find(c=>c.id===category)!.price_usd_cents}
+              done={m=>{setMsg(m);setCategory('');reload(v=>v+1);}}/>}
+          <details><summary className="cursor-pointer py-2 text-sm">Otra opción · usar un código de invitación</summary>
+          <button className="btn-lime" type="button" disabled={!category} onClick={()=>void perform('invite')}>Invitar a mi compañero</button>
+          <Field label="¿Ya recibiste una invitación?"><input className="input" placeholder="Pega el código privado" value={token} onChange={e=>setToken(e.target.value.trim())}/></Field>
+          <button className="btn-ghost" type="button" disabled={!category||!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(token)} onClick={()=>void perform('join',token)}>Aceptar y enviar la dupla</button></details>
+        </fieldset>}
+      {visible.map(row=>{
+        const account=accountMap.get(row.id);
+        return <article key={row.id} className="space-y-2 rounded-xl border border-white/20 p-3">
+        <h3 className="font-semibold">{categories.find(c=>c.id===row.category)?.name} · {row.names}</h3>
+        <p>{row.registration ? REG_LABEL[row.registration] : entryLabel[row.state]} {row.code}</p>
+        {row.state==='invite'&&<>
+          <p>Comparte este código solo con tu compañero. Debe entrar al mismo torneo y categoría con su perfil activo.</p>
+          <input aria-label="Código de invitación" className="input" readOnly value={row.id} onFocus={e=>e.currentTarget.select()}/>
+          <button className="btn-ghost" type="button" onClick={()=>void navigator.clipboard.writeText(row.id).then(()=>setMsg('Código copiado.')).catch(()=>setError('Selecciona y copia el código manualmente.'))}>Copiar código</button>
+        </>}
+        {account&&<>
+          <AccountPanel03 db={db} tournament={tournament} desk={admin} account={account} zone={accounts.zone} refresh={()=>reload(v=>v+1)}/>
+          {!admin&&data.open&&<details><summary className="cursor-pointer py-2">Actualizar mis horas no disponibles</summary>
+            <Direct03 key={row.id+'-'+refresh} db={db} tournament={tournament} existing={account} category={row.category} fee={account.fee} done={m=>{setMsg(m);reload(v=>v+1);}}/>
+          </details>}
+        </>}
+        {row.state==='pending'&&!account?.proofs.length&&<p>{row.receipt?'Comprobante anterior recibido':'Sin comprobante'}</p>}
+        {!admin&&row.state==='pending'&&accounts.problem&&!row.receipt&&<Field label="Comprobante anterior · JPG o PNG hasta 1 MB"><input type="file" className="input" accept="image/png,image/jpeg" disabled={busy}
+          onChange={e=>{const f=e.target.files?.[0];if(f)void perform('upload',row.id,f);e.target.value='';}}/></Field>}
+        {!admin&&['invite','pending'].includes(row.state)&&<button type="button" className="btn-ghost" disabled={busy} onClick={()=>void perform('cancel',row.id)}>Cancelar solicitud</button>}
+        {admin&&<div className="flex flex-wrap gap-2">
+          {row.receipt&&!account?.proofs.length&&<button type="button" className="btn-ghost" disabled={busy} onClick={()=>image?.id===row.id?setImage(undefined):void perform('receipt',row.id)}>{image?.id===row.id?'Ocultar':'Ver comprobante'}</button>}
+          <button type="button" className="btn-lime" disabled={busy||!data.enabled} onClick={()=>void perform('approve',row.id)}>Aprobar</button>
+          <button type="button" className="btn-ghost" disabled={busy} onClick={()=>void perform('reject',row.id)}>Rechazar</button>
+        </div>}
+        {image?.id===row.id&&<img className="max-h-96 max-w-full object-contain" src={image.src} alt="Comprobante de inscripción"/>}
+      </article>;})}
+    </>}
+  </Card>;
+}
+
+type DirectoryEntry={id:string;name:string;tail:string};
+function StaffPair({db,tournament,categories,refresh}:{
+  db:SupabaseClient;tournament:string;categories:{id:string;name:string;sport:string}[];refresh:()=>void;
+}){
+  const [category,setCategory]=useState('');
+  const [query,setQuery]=useState('');
+  const [people,setPeople]=useState<DirectoryEntry[]>([]);
+  const [chosen,setChosen]=useState<DirectoryEntry[]>([]);
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState('');
+  async function execute(send:boolean){
+    if(busy)return;
+    setBusy(true);setError('');
+    try{
+      if(send){
+        const r=await db.rpc('rc4_enroll',{p_t:tournament,p_op:'staff',p_c:category,p_id:chosen[0]?.id,p_partner:chosen[1]?.id});
+        if(r.error)throw new Error(r.error.code==='P0001'?r.error.message:'No se pudo enviar la solicitud.');
+        setChosen([]);setPeople([]);setQuery('');refresh();
+      }else{
+        setPeople([]);
+        const r=await db.rpc('rc4_directory',{p_t:tournament,p_query:query.trim()});
+        if(r.error)throw new Error('No se pudo consultar el directorio.');
+        if(!r.data?.length)setError('Sin perfiles activos para esta búsqueda.');
+        setPeople(r.data??[]);
+      }
+    }catch(e){setError(textOf(e));}finally{setBusy(false);}
+  }
+  return <details className="rounded-xl border border-white/20 p-3">
+    <summary className="cursor-pointer font-semibold">Inscribir desde perfiles activos</summary>
+    <fieldset className="mt-3 space-y-3" disabled={busy}>
+      <Field label="Categoría"><select className="input" value={category} onChange={e=>setCategory(e.target.value)}>
+        <option value="">Elige una categoría</option>
+        {categories.map(c=><option key={c.id} value={c.id}>{c.name} · {c.sport}</option>)}
+      </select></Field>
+      {chosen.map(x=><button key={x.id} type="button" className="btn-ghost" onClick={()=>setChosen(prev=>prev.filter(y=>y.id!==x.id))}>{x.name} · •••{x.tail} · Quitar</button>)}
+      {chosen.length<2&&<>
+        <Field label="Nombre, documento o teléfono"><input className="input" maxLength={80} type="search" autoComplete="off" value={query} onChange={e=>{setQuery(e.target.value);setPeople([]);}}/></Field>
+        <button className="btn-ghost" type="button" disabled={query.trim().length<3} onClick={()=>void execute(false)}>Buscar jugador</button>
+        <ul>{people.map(x=><li key={x.id}><button type="button" className="btn-ghost btn-sm" disabled={chosen.some(y=>y.id===x.id)}
+          onClick={()=>{setChosen(prev=>[...prev,x]);setPeople([]);setQuery('');}}>{x.name} · •••{x.tail} · Añadir</button></li>)}</ul>
+      </>}
+      <button type="button" className="btn-lime" disabled={!category||chosen.length!==2} onClick={()=>void execute(true)}>Enviar a revisión</button>
+      {error&&<p role="alert">{error}</p>}
+    </fieldset>
+  </details>;
 }

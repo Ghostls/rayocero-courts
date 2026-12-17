@@ -200,3 +200,113 @@ export function rrMatches(ids: readonly string[], prefix: string, groupId: strin
     };
   });
 }
+
+// FVP 4.1–4.4, página 4. La clasificación histórica conserva su API.
+import { fvpResult, type FvpScoreInput, type FvpMode } from './scoring';
+export type FvpMatch = {a:string;b:string;result:FvpScoreInput};
+export function fvpFixtureKey(a:string,b:string) {
+  if(!a.trim()||!b.trim()||a===b)throw new Error('El cruce requiere dos parejas distintas.');
+  return JSON.stringify([a,b].sort());
+}
+function checkEntries(ids:readonly string[]){
+  if(ids.length<2||ids.some(id=>!id.trim())||new Set(ids).size!==ids.length)
+    throw new Error('Revisa las parejas del grupo.');
+}
+export function fvpFixtures(ids:readonly string[], existing:readonly RRPairing[]=[]){
+  checkEntries(ids);
+  const seen=new Map<string,RRPairing>();
+  for(const row of existing){
+    const key=fvpFixtureKey(row.a,row.b);
+    if(!ids.includes(row.a)||!ids.includes(row.b)||seen.has(key))throw new Error('Cruce duplicado o fuera del grupo. Revisa antes de regenerar.');
+    seen.set(key,row);
+  }
+  return circleRounds(ids).map(row=>seen.get(fvpFixtureKey(row.a,row.b))??row);
+}
+
+export function fvpSnake(pairs:readonly {id:string;points:number}[],sizes:readonly number[],seed:string) {
+  checkEntries(pairs.map(x=>x.id));
+  if(!seed.trim()||sizes.some(s=>!Number.isSafeInteger(s)||s<2)||sizes.reduce((a,b)=>a+b,0)!==pairs.length||
+    pairs.some(p=>!Number.isFinite(p.points)||p.points<0))throw new Error('Revisa puntajes, semilla y cupos de los grupos.');
+  const random=mulberry32(seedFromString(seed));
+  const bands=new Map<number,string[]>();
+  for(const {points,id} of pairs)bands.set(points,[...(bands.get(points)??[]),id]);
+  const order=[...bands.keys()].sort((a,b)=>b-a).flatMap(p=>shuffle(bands.get(p)!.sort(),random));
+  const groups=sizes.map(()=>[] as string[]);
+  let cursor=0;
+  for(let row=0;cursor<order.length;row++){
+    for(let i=0;i<sizes.length;i++){
+      const idx=row%2?sizes.length-i-1:i;
+      if(groups[idx].length<sizes[idx])groups[idx].push(order[cursor++]);
+    }
+  }
+  return {seed,order,groups};
+}
+
+export type FvpRow=StandingRow & {criterion:string;ratio:number|null;pending:boolean};
+export function fvpStandings(mode:FvpMode,ids:readonly string[],matches:readonly FvpMatch[],
+  draws:readonly {order:readonly string[];reference:string}[]=[]){
+  checkEntries(ids);
+  const winners=new Map<string,string>();
+  const rows:FvpRow[]=ids.map(id=>({id,played:0,won:0,lost:0,setsFor:0,setsAgainst:0,gamesFor:0,gamesAgainst:0,
+    points:0,rank:0,criterion:'Victorias',ratio:null,pending:false}));
+  const byId=new Map(rows.map(row=>[row.id,row]));
+  for(const {a,b,result} of matches){
+    const key=fvpFixtureKey(a,b);
+    const left=byId.get(a),right=byId.get(b);
+    if(!left||!right||winners.has(key))throw new Error('Resultado duplicado o ajeno al grupo.');
+    const s=fvpResult(mode,result);
+    winners.set(key,s.winner==='A'?a:b);
+    for(const row of [left,right]){
+      row.played++;
+      if(row.id===winners.get(key))row.won++;else row.lost++;
+      row.points=row.won;
+      row.setsFor+=row===left?s.setsA:s.setsB;
+      row.setsAgainst+=row===left?s.setsB:s.setsA;
+      row.gamesFor+=row===left?s.gamesA:s.gamesB;
+      row.gamesAgainst+=row===left?s.gamesB:s.gamesA;
+      row.ratio=row.gamesFor/(row.gamesFor+row.gamesAgainst);
+    }
+  }
+  const finished=matches.length===ids.length*(ids.length-1)/2;
+  const order:FvpRow[]=[];
+  const used=new Set<number>();
+  function place(group:FvpRow[],criterion:string,shared=false){
+    const start=order.length+1;
+    for(const x of group){
+      x.criterion=criterion;x.rank=shared?start:order.length+1;x.pending=shared;order.push(x);
+    }
+  }
+  function triple(group:FvpRow[],stage:number):void{
+    if(stage===3){
+      const i=draws.findIndex(d=>d.order.length===group.length&&group.every(x=>d.order.includes(x.id)));
+      if(i<0){place(group,'Sorteo público pendiente',true);return;}
+      if(!draws[i].reference.trim())throw new Error('Falta el acta del sorteo.');
+      used.add(i);
+      place(draws[i].order.map(id=>byId.get(id)!),'Sorteo público · '+draws[i].reference);
+      return;
+    }
+    const compare=(a:FvpRow,b:FvpRow)=>stage===0?(b.setsFor-b.setsAgainst)-(a.setsFor-a.setsAgainst)
+      :stage===1?(b.gamesFor-b.gamesAgainst)-(a.gamesFor-a.gamesAgainst)
+      :b.gamesFor*a.gamesAgainst-a.gamesFor*b.gamesAgainst;
+    const sorted=[...group].sort(compare);
+    for(let i=0;i<sorted.length;){
+      let j=i+1;
+      while(j<sorted.length&&compare(sorted[i],sorted[j])===0)j++;
+      if(j===i+1)place([sorted[i]],['Diferencia de sets','Diferencia de games','Coeficiente de games'][stage]);
+      else triple(sorted.slice(i,j),stage+1);
+      i=j;
+    }
+  }
+  for(const wins of [...new Set(rows.map(x=>x.won))].sort((a,b)=>b-a)){
+    const block=rows.filter(x=>x.won===wins);
+    if(block.length===1)place(block,'Victorias');
+    else if(!finished)place(block,'Grupo en juego',true);
+    else if(block.length===2){
+      const [x,y]=block;
+      place(winners.get(fvpFixtureKey(x.id,y.id))===x.id?[x,y]:[y,x],'Enfrentamiento directo');
+    }else if(block.length===3)triple(block,0);
+    else place(block,'Dictamen arbitral pendiente',true);
+  }
+  if(used.size!==draws.length)throw new Error('El acta de sorteo no corresponde al empate actual.');
+  return {rows:order,finished,ready:finished&&!order.some(x=>x.pending)};
+}

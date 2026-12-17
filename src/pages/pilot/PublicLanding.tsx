@@ -15,11 +15,12 @@ import beachSmall from '../../assets/landing/beach-tennis-640.webp';
 import './PublicLanding.css';
 
 export interface PublicTournament {
-  id: string; name: string; city: string; venue: string; status: TStatus; sports: Sport[];
+  id: string; code:string; name: string; city: string; venue: string; status: TStatus; sports: Sport[];
   start_date: string; end_date: string; reg_open_at: string | null; reg_close_at: string | null;
 }
 
-const FIELDS = 'id,name,city,venue,status,sports,start_date,end_date,reg_open_at,reg_close_at';
+type CatalogRow = PublicTournament & { categories: { sport: Sport }[] };
+const FIELDS = 'id,code,name,city,venue,status,sports,start_date,end_date,reg_open_at,reg_close_at,categories(sport)';
 const FILTERS = [
   ['all','Todos los torneos'], ['registration','Inscripciones abiertas'], ['live','En juego'], ['finished','Finalizados'],
 ] as const;
@@ -63,14 +64,14 @@ function dateRange(t: PublicTournament) {
 }
 
 async function readCatalog(db: SupabaseClient, signal: AbortSignal, sport?: Sport) {
-  const result: PublicTournament[] = [];
+  const result: CatalogRow[] = [];
   let offset = 0;
   while (!signal.aborted) {
     const query = db.from('tournaments').select(FIELDS,{count:'exact'})
       .eq('demo',false).not('status','in','(BORRADOR,ARCHIVADO)');
     if (sport) query.contains('sports', [sport]);
     const { data,error,count } = await query.order('start_date',{ascending:false}).order('id')
-      .range(offset,offset+PAGE-1).abortSignal(signal).returns<PublicTournament[]>();
+      .range(offset,offset+PAGE-1).abortSignal(signal).returns<CatalogRow[]>();
     if (error) throw new Error(error.message);
     const rows=data ?? [];
     result.push(...rows.filter(t => t.status!=='BORRADOR' && t.status!=='ARCHIVADO'));
@@ -130,23 +131,60 @@ export default function PublicLanding({ db, onTournament, onProfile, catalogOnly
 }
 
 function TournamentCatalog({ db, onTournament, sport }: Pick<LandingProps, 'db' | 'onTournament'> & { sport?: Sport }) {
-  const [events,setEvents] = useState<PublicTournament[]>();
+  const [events,setEvents] = useState<CatalogRow[]>();
+  const [search,setSearch] = useState('');
+  const [enabled,setEnabled] = useState(new Set<string>());
+  const [unavailable,setUnavailable] = useState(false);
   const [filter,setFilter] = useState<Filter>('all');
   const [error,setError] = useState('');
   const [retry,setRetry] = useState(0);
   const [limit,setLimit] = useState(9);
-
   useEffect(() => {
     const request = new AbortController();
-    setError('');
-    void readCatalog(db,request.signal,sport)
-      .then(rows => { if (!request.signal.aborted) setEvents(rows); })
-      .catch(reason => { if (!request.signal.aborted) setError(reason instanceof Error ? reason.message : 'Catálogo no disponible.'); });
-    return () => request.abort();
+    let loading = false;
+    async function refresh() {
+      if (request.signal.aborted || loading) return;
+      loading = true;
+      try {
+        const [rows, availability] = await Promise.allSettled([
+          readCatalog(db,request.signal,sport),
+          db.rpc('rc4_open_events').abortSignal(request.signal),
+        ]);
+        if (request.signal.aborted) return;
+        if (rows.status === 'rejected') {
+          setError('No se pudo actualizar el catálogo.');
+          setEnabled(new Set());
+          return;
+        }
+        setEvents(rows.value);
+        setError('');
+        const result = availability.status === 'fulfilled' ? availability.value : null;
+        const verified = result && !result.error && Array.isArray(result.data);
+        setEnabled(new Set<string>(verified ? result.data : []));
+        setUnavailable(!verified);
+      } finally { loading = false; }
+    }
+    const onVisible = () => { if (!document.hidden) void refresh(); };
+    void refresh();
+    const timer = window.setInterval(onVisible, 30000);
+    window.addEventListener('focus', onVisible);
+    document.addEventListener('visibilitychange',onVisible);
+    window.addEventListener('rayocero:catalogo',onVisible);
+    return () => {
+      request.abort();
+      window.clearInterval(timer);
+      window.removeEventListener('focus',onVisible);
+      document.removeEventListener('visibilitychange',onVisible);
+      window.removeEventListener('rayocero:catalogo',onVisible);
+    };
   },[db,retry,sport]);
+  const isOpen = (t: CatalogRow) => t.status === 'INSCRIPCIONES_ABIERTAS' && enabled.has(t.id)
+    && (!sport || t.categories.some(category => category.sport === sport));
 
-  const visible = (events ?? []).filter(t => filter==='all' || (filter==='registration' && registrationOpen(t))
-    || (filter==='live' && t.status==='EN_CURSO') || (filter==='finished' && t.status==='FINALIZADO'));
+  const fold=(v:string)=>v.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+  const visible = (events ?? []).filter(t=>fold([t.code,t.name,t.city,t.venue].join(' ')).includes(fold(search.trim())))
+    .filter(t => filter==='all' || (filter==='registration' && isOpen(t))
+    || (filter==='live' && t.status==='EN_CURSO') || (filter==='finished' && t.status==='FINALIZADO')).sort((a,b)=>Number(isOpen(b))-Number(isOpen(a)));
 
   return <section aria-labelledby="courts-catalog" className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
@@ -155,23 +193,25 @@ function TournamentCatalog({ db, onTournament, sport }: Pick<LandingProps, 'db' 
         </h2>
         {events && <p className="text-sm text-white/65">{visible.length} {visible.length===1?'torneo':'torneos'}</p>}
       </div>
+      <input type="search" className="input" aria-label="Buscar torneos" placeholder="Torneo, código, ciudad o sede" value={search} onChange={e=>{setSearch(e.target.value);setLimit(9);}} />
       <div className="flex flex-wrap gap-2" role="group" aria-label="Filtrar torneos">
         {FILTERS.map(([id,label]) => <button key={id} type="button" aria-pressed={filter===id}
           className={`btn-sm ${filter===id?'btn-lime':'btn-ghost'}`} onClick={()=>{setFilter(id);setLimit(9);}}>{label}</button>)}
       </div>
+      {unavailable && <p role="status">No se pudo verificar la disponibilidad de inscripciones. <button className="btn-ghost" onClick={()=>setRetry(value=>value+1)}>Reintentar</button></p>}
       {!events && !error && <Card><p role="status" className="text-sm text-white/70">Cargando torneos…</p></Card>}
       {error && <Card className="space-y-3">
         <p role="alert" className="text-sm text-warn">No se pudo consultar el catálogo. Intenta actualizarlo.</p>
         <button type="button" className="btn-ghost btn-sm" onClick={()=>setRetry(value=>value+1)}>Volver a cargar</button>
       </Card>}
-      {events && !error && !visible.length && <Card className="flex items-center gap-3">
+      {events && !error && !(unavailable && filter==='registration') && !visible.length && <Card className="flex items-center gap-3">
         <Trophy size={22} className="shrink-0 text-lime" aria-hidden="true" />
-        <p className="text-white/75">{filter==='registration'?'No hay inscripciones abiertas en este momento.'
+        <p className="text-white/75">{search.trim()?'Sin coincidencias para esta búsqueda.':filter==='registration'?'No hay inscripciones abiertas en este momento.'
           : filter==='all'?(sport ? 'Aún no hay torneos publicados para esta disciplina.' : 'Aún no hay torneos publicados.'):'No hay torneos para el filtro seleccionado.'}</p>
       </Card>}
-      {visible.length>0 && <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+      {!error && visible.length>0 && <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
         {visible.slice(0,limit).map(tournament => {
-          const open = registrationOpen(tournament);
+          const open = isOpen(tournament);
           const live = tournament.status==='EN_CURSO';
           return <article key={tournament.id} className="glass flex min-w-0 flex-col overflow-hidden transition hover:border-lime/40">
             <div className="h-1.5 bg-gradient-to-r from-lime via-lime/30 to-transparent" aria-hidden="true" />
@@ -181,7 +221,7 @@ function TournamentCatalog({ db, onTournament, sport }: Pick<LandingProps, 'db' 
                   {tournament.sports.map(sport => SPORT_LABEL[sport]).join(' / ')}
                 </span>
                 <Chip tone={open || live?'lime':'mute'}>{open || tournament.status!=='INSCRIPCIONES_ABIERTAS'
-                  ? TSTATUS_LABEL[tournament.status] : 'Fuera del plazo de inscripción'}</Chip>
+                  ? TSTATUS_LABEL[tournament.status] : unavailable ? 'Disponibilidad por verificar' : 'Inscripción web fuera de plazo o pendiente de habilitar'}</Chip>
               </div>
               <h3 className="h-display break-words text-2xl">{tournament.name}</h3>
               <ul className="flex-1 space-y-2 text-sm text-white/70">
@@ -194,7 +234,7 @@ function TournamentCatalog({ db, onTournament, sport }: Pick<LandingProps, 'db' 
                 <button type="button" className={`btn-sm ${open?'btn-ghost':'btn-lime'}`} onClick={()=>onTournament(tournament.id,false)}>
                   Ver torneo <ArrowRight size={14} aria-hidden="true" />
                 </button>
-                {open && <button type="button" className="btn-lime btn-sm" onClick={()=>onTournament(tournament.id,true)}>Ver inscripción</button>}
+                {open && <button type="button" className="btn-lime btn-sm" onClick={()=>onTournament(tournament.id,true)}>Inscribirse</button>}
               </div>
             </div>
           </article>;
