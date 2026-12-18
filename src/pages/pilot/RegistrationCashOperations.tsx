@@ -592,9 +592,11 @@ type Context03={db:SupabaseClient;tournament:string};
 const methods03={ZELLE:'Zelle',PAGO_MOVIL:'Pago Móvil',TRANSFERENCIA:'Transferencia',BINANCE:'Binance'};
 const currency03=(m:Proof03['method'])=>m==='ZELLE'||m==='BINANCE'?'USD':'VES';
 async function entry03(ctx:Context03,op:string,values:Record<string,unknown>={},signal?:AbortSignal) {
-  const req=ctx.db.rpc('rc03_entry',{p_t:ctx.tournament,p_op:op,p_data:values});
+  const req=op==='lookup'
+    ?ctx.db.rpc('rc053_lookup',{p_t:ctx.tournament,p_c:values.category,p_doc:values.doc})
+    :ctx.db.rpc('rc03_entry',{p_t:ctx.tournament,p_op:op,p_data:values});
   const {data,error}=await (signal?req.abortSignal(signal):req);
-  if(error||!data)throw new Error(error?.code==='P0001'?error.message:error?.code==='PGRST202'?'Falta instalar Inscripciones 03 en Supabase.':'No se pudo completar la consulta. Actualiza y verifica el estado.');
+  if(error||!data)throw new Error(error?.code==='P0001'?error.message:error?.code==='PGRST202'?(op==='lookup'?'Falta activar la verificación deportiva 05.3.':'Falta instalar Inscripciones 03 en Supabase.'):'No se pudo completar la consulta. Actualiza y verifica el estado.');
   if(data.warning)throw new Error(data.warning);
   return data;
 }
@@ -651,9 +653,33 @@ function Grid03({slots,zone,chosen,change}:{slots:Slot03[];zone:string;chosen:st
     {!!chosen.length&&<button type="button" className="btn-ghost" onClick={()=>change([])}>Limpiar selección</button>}
   </div>;
 }
-function Direct03({db,tournament,category,fee,done,existing}:Context03 & {category:string;fee:number;done:(msg:string)=>void;existing?:Account03}){
+type Plan52={pair:string;method:Proof03['method'];amount:number};
+type Review53={source:'OPEN'|'FVP'|'RAYOCERO';ok:boolean;level?:string;points?:number;reason?:string;pending?:boolean;asof?:string};
+type Eligibility53={me:Review53;partner:Review53;total:number|null};
+function Summary53({review:r}:{review:Eligibility53}){
+  if(r.me.source==='OPEN')return <p className="mt-3 text-sm text-white/80">Categoría sin filtro adicional de nivel. Se mantienen las reglas del torneo.</p>;
+  return <div className="space-y-2 border-y border-white/15 py-3 my-3 text-sm">
+    <b>Elegibilidad · {r.me.source==='FVP'?'FVP':'Rayocero'}</b>
+    {[r.me,r.partner].map((p,i)=><div key={i} className="flex flex-wrap justify-between gap-1">
+      <span>{i?'Compañero':'Tú'}{p.level?' · '+p.level:''}</span>
+      <strong className={p.ok?'text-lime':'text-warn'}>{p.ok?p.points+' pts':p.reason}</strong>
+      {p.asof&&<small className="basis-full text-white/70">Verificación del {new Date(p.asof).toLocaleDateString('es-VE',{timeZone:'America/Caracas'})}</small>}
+    </div>)}
+    {r.total!==null&&<p className="font-semibold">Puntos de siembra de la pareja · {r.total}</p>}
+    {(r.me.pending||r.partner.pending)&&<p className="text-warn">Regularicen la solvencia FVP de la pareja antes de salir a cancha. Es independiente del pago del torneo.</p>}
+    {(!r.me.ok||!r.partner.ok)&&<p>Revisa la categoría o solicita a Dirección que verifique el nivel.</p>}
+  </div>;
+}
+function Direct03({db,tournament,category,fee,done,existing,eventName,categoryName}:Context03 & {category:string;fee:number;eventName?:string;categoryName?:string;done:(msg:string,plan?:Plan52)=>void;existing?:Account03}){
   const [doc,setDoc]=useState('');
-  const [partner,setPartner]=useState<{name:string;tail:string;key:string}>();
+  const [lookupError,setLookupError]=useState('');
+  const [searching,setSearching]=useState(false);
+  const [slotError,setSlotError]=useState('');
+  const current=useRef<AbortController>();
+  const clean=doc.toUpperCase().replace(/[.\s\u2010-\u2014\u2212-]/gu,'');
+  const valid=/^[VE]?[0-9]{7,8}$/.test(clean);
+  const [partner,setPartner]=useState<{name:string;tail:string;key:string;sportReview:Eligibility53}>();
+  const eligible=partner?.sportReview?.me?.ok===true&&partner.sportReview.partner?.ok===true;
   const [grid,setGrid]=useState<{slots:Slot03[];tz:string}>();
   const [chosen,choose]=useState<string[]>(existing?.blocked.filter(b=>b.mine).map(b=>b.start)??[]);
   const [consent,setConsent]=useState(false);
@@ -664,41 +690,140 @@ function Direct03({db,tournament,category,fee,done,existing}:Context03 & {catego
     const ctrl=new AbortController();
     entry03({db,tournament},'slots',{category},ctrl.signal).then(g=>{
       if(!ctrl.signal.aborted){
+        const canonical=chosen.map(old=>g.slots.find((x:Slot03)=>Date.parse(x.start)===Date.parse(old))?.start??old);
+        choose([...new Set<string>(canonical)]);
         setGrid(g);
-        if(chosen.some(d=>!g.slots.some((x:Slot03)=>Date.parse(x.start)===Date.parse(d))))setError('Hay horarios que ya no están disponibles. Limpia la selección y revisa los nuevos turnos.');
+        if(chosen.some(d=>!g.slots.some((x:Slot03)=>Date.parse(x.start)===Date.parse(d))))setSlotError('Hay horarios que ya no están disponibles. Limpia la selección y revisa los nuevos turnos.');
       }
-    }).catch(e=>{if(!ctrl.signal.aborted)setError(textOf(e));});
+    }).catch(e=>{if(!ctrl.signal.aborted)setSlotError(textOf(e));});
     return ()=>ctrl.abort();
   },[db,tournament,category,retry]);
-  async function send(op:'lookup'|'hours'|'enroll'){
-    if(busy)return;
+  async function lookup(){
+    if(current.current || busy || existing)return;
+    setPartner(undefined);setConsent(false);setError('');setLookupError('');
+    if(!valid){setLookupError('Escribe los 7 u 8 dígitos de la cédula. Puedes incluir V o E, puntos, espacios y guiones.');return;}
+    const ctrl=new AbortController();
+    current.current=ctrl;
+    setSearching(true);
+    try{
+      const found=await entry03({db,tournament},'lookup',{category,doc:clean},ctrl.signal);
+      if(!found.name||!found.key||!found.sportReview?.me||!found.sportReview?.partner)throw new Error('No se pudo verificar el perfil. Reintenta la búsqueda.');
+      if(!ctrl.signal.aborted)setPartner(found);
+    }catch(e){if(!ctrl.signal.aborted)setLookupError(textOf(e));}
+    finally{if(current.current===ctrl){current.current=undefined;setSearching(false);}}
+  }
+  const timer=useRef<number>();
+  useEffect(()=>{
+    if(!existing && /^[VE]?[0-9]{8}$/.test(clean)){
+      timer.current=window.setTimeout(()=>void lookup(),650);
+    }
+    return ()=>{window.clearTimeout(timer.current);current.current?.abort();current.current=undefined;};
+  },[doc,category,tournament]);
+  function manual(){
+    window.clearTimeout(timer.current);
+    void lookup();
+  }
+  async function send(op:'hours'|'enroll'){
+    if(sending.current||!grid||slotError||busy||searching||(op==='enroll'&&(!partner||!eligible||!consent||!valid)))return;
     setBusy(true);setError('');
     try{
-      const data=await entry03({db,tournament},op,{category,doc,fee,key:partner?.key,consent,pair:existing?.id,blocked:chosen});
-      if(op==='lookup')setPartner(data);
-      else done(existing?'Disponibilidad guardada.':'Dupla enviada a revisión. Puedes adjuntar el comprobante en tu cuenta.');
-    }catch(e){setError(textOf(e));}finally{setBusy(false);}
+      sending.current=true;
+      const response=await entry03({db,tournament},op,{category,doc:clean,fee,key:partner?.key,consent,pair:existing?.id,blocked:chosen});
+      if(!response.done||!response.pair)throw new Error('Actualiza las solicitudes antes de volver a enviar.');
+      done(existing?'Disponibilidad guardada.':'Solicitud enviada a revisión. '+(fee?'Puedes reportar tu pago en la cuenta provisional.':''),
+        existing||!fee?undefined:{pair:response.pair,method,amount:firstAmount});
+    }catch(e){setError(textOf(e));}finally{sending.current=false;setBusy(false);}
   }
-  return <fieldset disabled={busy} className="min-w-0 space-y-3">
-    {!existing&&<>
-      <Field label="Cédula de tu compañero"><input className="input" placeholder="V-12345678" maxLength={18} value={doc}
-        onChange={e=>{setDoc(e.target.value.toUpperCase());setPartner(undefined);setConsent(false);}}/></Field>
-      <button type="button" className="btn-ghost" disabled={!doc} onClick={()=>void send('lookup')}>Buscar compañero</button>
-      {partner&&<div className="rounded-2xl border border-lime/40 bg-lime/5 p-3">
-        <strong className="text-lime">{partner.name}</strong><p className="text-sm">Perfil activo · Documento •••{partner.tail}</p>
-        <label className="mt-3 block text-sm"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/> Mi compañero me autorizó a inscribir la pareja.</label>
+  const [stage,setStage]=useState<2|3|4|5>(existing?3:2);
+  const [split,setSplit]=useState(false);
+  const [method,setMethod]=useState<Proof03['method']>('ZELLE');
+  const sending=useRef(false);
+  const heading=useRef<HTMLHeadingElement>(null);
+  const next=(step:2|3|4|5)=>{
+    setError('');
+    setStage(step);
+    requestAnimationFrame(()=>{
+      heading.current?.focus({preventScroll:true});
+      heading.current?.scrollIntoView?.({block:'start'});
+    });
+  };
+  const firstAmount=split?Math.ceil(fee/2):fee;
+  const steps=['Categoría','Compañero','Horarios','Pago','Revisión'];
+  const canContinue=!!grid && !slotError && !searching;
+  return <fieldset disabled={busy} className="min-w-0 space-y-4 [overflow-wrap:anywhere]">
+    {!existing && <div className="space-y-3 rounded-2xl border border-white/15 bg-white/5 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold uppercase tracking-wider text-lime">
+        <span>Paso {stage} de 5</span><span>{money(fee)} por pareja</span>
+      </div>
+      <div className="flex gap-1.5" aria-hidden>{steps.map((label,index)=>
+        <span key={label} className={'h-1.5 flex-1 rounded-full '+(index<stage?'bg-lime':'bg-white/15')}/>)}</div>
+      <h3 ref={heading} tabIndex={-1} className="scroll-mt-28 text-xl font-bold tracking-tight outline-none">{steps[stage-1]}</h3>
+    </div>}
+    {!existing&&stage===2&&<>
+      <Field label="Cédula de tu compañero"><input className="input min-h-12 text-base" placeholder="V-12.345.678" autoComplete="off" autoCapitalize="characters" value={doc}
+        onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();manual();}}}
+        onChange={e=>{current.current?.abort();current.current=undefined;setSearching(false);setDoc(e.target.value.toUpperCase());setPartner(undefined);setConsent(false);setLookupError('');setError('');}}/></Field>
+      <p className="text-sm text-white/75">Puedes incluir V o E, puntos y guiones. Con ocho dígitos buscamos automáticamente. Con siete, pulsa Buscar compañero.</p>
+      <button type="button" className="btn-ghost min-h-12" disabled={!doc.trim()||searching} onClick={manual}>{searching?'Buscando…':'Buscar compañero'}</button>
+      {lookupError&&<p role="alert" className="text-warn">{lookupError}</p>}
+      {partner&&<div role="status" className="rounded-2xl border border-lime/40 bg-lime/5 p-4">
+        <strong className="flex items-center gap-2 text-lime"><Check size={17} aria-hidden/>{partner.name}</strong>
+        <p className="text-sm">Perfil activo · Documento •••{partner.tail}</p>
+        <Summary53 review={partner.sportReview}/>
+        <label className="mt-3 flex min-h-12 items-center gap-3 text-sm"><input type="checkbox" className="h-5 w-5 shrink-0 accent-lime" disabled={!eligible} checked={consent} onChange={e=>setConsent(e.target.checked)}/> Mi compañero me autorizó a inscribir la pareja.</label>
       </div>}
     </>}
-    {grid&&<Grid03 slots={grid.slots} zone={grid.tz} chosen={chosen} change={choose}/>}
-    {error&&<p role="alert" className="text-warn">{error} <button type="button" className="underline" onClick={()=>{setError('');setGrid(undefined);setRetry(n=>n+1);}}>Actualizar horas</button></p>}
-    <button type="button" className="btn-lime" disabled={!grid||(!existing&&(!partner||!consent))} onClick={()=>void send(existing?'hours':'enroll')}>
-      {existing?'Guardar mi disponibilidad':'Inscribir pareja · '+money(fee)}
-    </button>
+    {stage===3&&<>
+      {!grid&&!slotError&&<p role="status">Consultando las canchas de la sede…</p>}
+      {grid&&<Grid03 slots={grid.slots} zone={grid.tz} chosen={chosen} change={a=>{
+        choose(a);
+        if(!a.length)setSlotError('');
+      }}/>}
+      <p className="text-sm text-white/75">Tu compañero puede marcar sus propias restricciones desde su cuenta. Cada jugador conserva su selección.</p>
+    </>}
+    {stage===4&&fee>0&&<>
+      <div className="grid gap-2 sm:grid-cols-2" role="group" aria-label="Forma de pago">
+        {[false,true].map(half=><button key={String(half)} type="button" aria-pressed={split===half}
+          className={'min-h-20 rounded-2xl border p-4 text-left '+(split===half?'border-lime bg-lime/10':'border-white/20')}
+          onClick={()=>setSplit(half)}>
+          <strong className="block">{half?'Cada uno paga su parte':'Pago por ambos'}</strong>
+          <span className="text-sm">{half?money(Math.ceil(fee/2))+' + '+money(Math.floor(fee/2)):money(fee)}</span>
+        </button>)}
+      </div>
+      <Field label="Método previsto"><select className="input min-h-12 text-base" value={method} onChange={e=>setMethod(e.target.value as Proof03['method'])}>
+        {Object.entries(methods03).map(([k,v])=><option key={k} value={k}>{v}</option>)}
+      </select></Field>
+      <p className="text-sm text-white/75">Esta selección prepara el formulario de comprobante en esta sesión. Podrás cambiarla después. No se mueve dinero.</p>
+    </>}
+    {stage===5&&partner&&grid&&<section className="space-y-3 rounded-2xl border border-white/15 p-4">
+      <Summary53 review={partner.sportReview}/>
+      <h4 className="text-lg font-semibold">Confirma tu solicitud</h4>
+      <dl className="grid gap-3 text-sm">
+        {([['Torneo',eventName],['Categoría',categoryName],['Compañero',partner.name],['Mis franjas bloqueadas',String(chosen.length)],
+          ['Total de pareja',money(fee)],...(fee?[['Pago previsto',methods03[method]+' · '+(split?'Por separado':'Por ambos')],['Mi importe previsto',money(firstAmount)]]:[])]).map(([label,value])=>
+          <div key={label} className="flex flex-wrap justify-between gap-2 border-b border-white/10 pb-2"><dt className="text-white/70">{label}</dt><dd className="font-semibold">{value}</dd></div>)}
+      </dl>
+      {chosen.length>0&&<ul className="text-sm">{chosen.map(start=><li key={start}>{format03(start,grid.tz)}</li>)}</ul>}
+      <p className="text-sm text-white/75">La organización revisará la pareja. El cupo y el cargo se formalizan al aprobar la inscripción con plaza disponible.</p>
+    </section>}
+    {error&&<p role="alert" className="text-warn">{error}</p>}
+    {stage>=3&&slotError&&<p role="alert" className="text-warn">{slotError}</p>}
+    {stage>=3&&(slotError||/disponibilidad|franjas/i.test(error))&&<button type="button" className="btn-ghost" onClick={()=>{next(3);setSlotError('');setGrid(undefined);setRetry(n=>n+1);}}>Actualizar horas</button>}
+    <div className="flex flex-wrap gap-2">
+      {!existing&&stage>2&&<button type="button" className="btn-ghost min-h-12" onClick={()=>next(stage===5?(fee?4:3):stage===4?3:2)}>Atrás</button>}
+      {existing||stage===5?<button type="button" className="btn-lime min-h-12 flex-1" disabled={!canContinue||(!existing&&(!partner||!eligible||!consent))} onClick={()=>void send(existing?'hours':'enroll')}>
+        {busy?'Guardando…':existing?'Guardar mi disponibilidad':'Enviar solicitud'}
+      </button>:<button type="button" className="btn-lime min-h-12 flex-1"
+        disabled={stage===2?(!valid||searching||!partner||!eligible||!consent):!canContinue}
+        onClick={()=>next(stage===2?3:stage===3&&fee?4:5)}>
+        {stage===2?'Elegir horarios':stage===3&&fee?'Preparar pago':'Revisar solicitud'}
+      </button>}
+    </div>
   </fieldset>;
 }
-function AccountPanel03({db,tournament,account:x,zone,desk,refresh,prefill}:Context03 & {account:Account03;zone:string;desk:boolean;refresh:()=>void;prefill?:(p:Proof03)=>void}){
-  const [method,setMethod]=useState<Proof03['method']>('ZELLE');
-  const [amount,setAmount]=useState('');
+function AccountPanel03({db,tournament,account:x,zone,desk,refresh,prefill,plan}:Context03 & {plan?:Plan52;account:Account03;zone:string;desk:boolean;refresh:()=>void;prefill?:(p:Proof03)=>void}){
+  const [method,setMethod]=useState<Proof03['method']>(plan?.method??'ZELLE');
+  const [amount,setAmount]=useState(()=>plan&&currency03(plan.method)==='USD'&&!x.paid&&!x.proofs.length?(Math.min(x.fee,plan.amount)/100).toFixed(2):'');
   const [ref,setRef]=useState('');
   const [file,setFile]=useState<File>();
   const [busy,setBusy]=useState(false);
@@ -748,7 +873,7 @@ function AccountPanel03({db,tournament,account:x,zone,desk,refresh,prefill}:Cont
       </div>}
       {preview?.id===p.id&&<img src={preview.url} className="max-h-96 w-full object-contain" alt="Comprobante de pago"/>}
     </div>)}
-    {!desk&&canPay&&due>0&&<details className="rounded-xl border border-white/15 p-3">
+    {!desk&&canPay&&due>0&&<details open={!!plan && !x.proofs.length} className="rounded-xl border border-white/15 p-3">
       <summary className="cursor-pointer py-2 font-semibold text-lime">Reportar mi pago</summary>
       <fieldset disabled={busy} className="grid min-w-0 gap-3">
         <p className="text-sm">Cada integrante puede enviar su parte. Si pagaste por ambos, envía un solo comprobante.</p>
@@ -778,6 +903,7 @@ export function Enrollment({db,tournament,title,categories,admin=false,signedIn,
   db:SupabaseClient;tournament:string;title:string;categories:{id:string;name:string;sport:string;price_usd_cents:number}[];
   admin?:boolean;signedIn:boolean;onProfile?:()=>void;onChange?:()=>void;
 }) {
+  const [plan,setPlan]=useState<Plan52>();
   const [data,setData]=useState<EntryData>();
   const [category,setCategory]=useState('');
   const [token,setToken]=useState('');
@@ -860,14 +986,16 @@ export function Enrollment({db,tournament,title,categories,admin=false,signedIn,
       </div>:!data.active?<button className="btn-lime" type="button" onClick={onProfile}>Completar mi perfil</button>
         :!data.open?<p>La inscripción en línea no está abierta para este torneo.</p>
         :!options.length?<p>No hay categorías de dobles configuradas.</p>:<fieldset disabled={busy} className="space-y-3">
-          <Field label="Categoría"><select className="input" value={category} onChange={e=>setCategory(e.target.value)}>
+          <Field label="Paso 1 · Categoría"><select className="input min-h-12 text-base" value={category} onChange={e=>setCategory(e.target.value)}>
             <option value="">Elige tu categoría</option>
             {options.map(c=><option key={c.id} value={c.id}>{c.name} · {c.sport==='PADEL'?'Pádel':'Beach Tennis'} · {money(c.price_usd_cents)}</option>)}
           </select></Field>
-          {category&&!data.items.some(r=>r.category===category&&r.state!=='rejected')&&
-            <Direct03 key={category} db={db} tournament={tournament} category={category} fee={options.find(c=>c.id===category)!.price_usd_cents}
-              done={m=>{setMsg(m);setCategory('');reload(v=>v+1);}}/>}
-          <details><summary className="cursor-pointer py-2 text-sm">Otra opción · usar un código de invitación</summary>
+          {category&&data.items.some(r=>r.category===category&&r.state!=='rejected')&&
+            <p role="status" className="text-sm text-warn">Ya tienes una solicitud para esta categoría. Consulta su estado más abajo.</p>}
+          {options.some(c=>c.id===category)&&!data.items.some(r=>r.category===category&&r.state!=='rejected')&&
+            <Direct03 key={category} eventName={title} categoryName={options.find(c=>c.id===category)?.name} db={db} tournament={tournament} category={category} fee={options.find(c=>c.id===category)!.price_usd_cents}
+              done={(m,p)=>{setPlan(p);setMsg(m);setCategory('');reload(v=>v+1);}}/>}
+          <details><summary className="min-h-12 cursor-pointer py-3 text-sm">Otra opción · usar un código de invitación</summary>
           <button className="btn-lime" type="button" disabled={!category} onClick={()=>void perform('invite')}>Invitar a mi compañero</button>
           <Field label="¿Ya recibiste una invitación?"><input className="input" placeholder="Pega el código privado" value={token} onChange={e=>setToken(e.target.value.trim())}/></Field>
           <button className="btn-ghost" type="button" disabled={!category||!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(token)} onClick={()=>void perform('join',token)}>Aceptar y enviar la dupla</button></details>
@@ -883,7 +1011,7 @@ export function Enrollment({db,tournament,title,categories,admin=false,signedIn,
           <button className="btn-ghost" type="button" onClick={()=>void navigator.clipboard.writeText(row.id).then(()=>setMsg('Código copiado.')).catch(()=>setError('Selecciona y copia el código manualmente.'))}>Copiar código</button>
         </>}
         {account&&<>
-          <AccountPanel03 db={db} tournament={tournament} desk={admin} account={account} zone={accounts.zone} refresh={()=>reload(v=>v+1)}/>
+          <AccountPanel03 db={db} tournament={tournament} desk={admin} plan={!admin&&plan?.pair===account.id?plan:undefined} account={account} zone={accounts.zone} refresh={()=>reload(v=>v+1)}/>
           {!admin&&data.open&&<details><summary className="cursor-pointer py-2">Actualizar mis horas no disponibles</summary>
             <Direct03 key={row.id+'-'+refresh} db={db} tournament={tournament} existing={account} category={row.category} fee={account.fee} done={m=>{setMsg(m);reload(v=>v+1);}}/>
           </details>}

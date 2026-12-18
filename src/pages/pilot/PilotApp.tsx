@@ -1,9 +1,11 @@
+import { StaffManagement } from './StaffManagement';
+import { DrawPlanner } from './DrawPlanner';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { Session, SupabaseClient, User } from '@supabase/supabase-js';
 import { QRCodeSVG } from 'qrcode.react';
 import { Link, useHref, useLocation, useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { ArrowUpRight, CalendarDays, ClipboardList, Copy, Gift, LayoutDashboard, ListChecks, LogOut, Shuffle, Swords, Tv, UserRound, UserSquare2, Wallet } from 'lucide-react';
+import { ArrowUpRight, CalendarDays, ClipboardList, Copy, Gift, LayoutDashboard, ListChecks, LogOut, Shuffle, Swords, Tv, UserRound, UserSquare2, UsersRound, Wallet } from 'lucide-react';
 import { Card, Chip, Field, Logo, Modal } from '../../ui/kit';
 import { cx, normDoc } from '../../lib/util';
 import { ROLE_LABEL } from '../../lib/rbac';
@@ -27,10 +29,29 @@ interface EventRow { id: string; code: string; name: string; venue: string; stat
 interface CategoryRow { id: string; name: string; sport: string; price_usd_cents: number; min_age: number | null; max_age: number | null }
 interface Membership { role: Role; tournament_id: string | null }
 type Profile = PlayerIdentityData;
-type Module = 'panel' | 'parejas' | 'cuadros' | 'partidos' | 'resultados' | 'horarios' | 'mesa' | 'kits' | 'caja';
+type Module = 'panel' | 'parejas' | 'cuadros' | 'partidos' | 'resultados' | 'horarios' | 'mesa' | 'kits' | 'caja' | 'personal';
 interface ModuleItem { id: Module; label: string; visible: boolean }
 interface AccountAccess { userId: string; memberships: Membership[] | null }
 const NO_MEMBERSHIPS: Membership[] = [];
+
+function entryModule(roles: Role[]): Module {
+  const staff = [...new Set(roles.filter(hasStaffRole))];
+  if (staff.length !== 1) return 'panel';
+  switch (staff[0]) {
+    case 'ARBITRO_PRINCIPAL': return 'cuadros';
+    case 'ARBITRO_PADEL':
+    case 'ARBITRO_BT': return 'partidos';
+    case 'RESULTADOS': return 'resultados';
+    case 'MESA_TECNICA': return 'mesa';
+    case 'CAJERO': return 'caja';
+    case 'KITS': return 'kits';
+    default: return 'panel';
+  }
+}
+
+function accessKey(rows: Membership[]) {
+  return rows.map(row => row.tournament_id + '/' + row.role).sort().join('|');
+}
 
 function hasStaffRole(role: Role) {
   return role !== 'JUGADOR' && role !== 'PUBLICO';
@@ -46,6 +67,7 @@ const MODULE_ICONS = {
   mesa: UserSquare2,
   kits: Gift,
   caja: Wallet,
+  personal: UsersRound,
 } satisfies Record<Module, typeof LayoutDashboard>;
 interface PilotData {
   tournament: EventRow | null; managed: EventRow[]; canCreate: boolean; isStaff: boolean; categories: CategoryRow[]; roles: Role[]; profile: Profile | null;
@@ -141,7 +163,7 @@ function RegistrationPanel({ db, event, disabled, edit }: {
   </section>;
 }
 
-async function load(db: SupabaseClient, userId: string | null, module: Module, selectedId: string, profileOnly: boolean, memberships: Membership[]): Promise<PilotData> {
+async function load(db: SupabaseClient, userId: string | null, selectedModule: Module | undefined, selectedId: string, profileOnly: boolean, memberships: Membership[]): Promise<PilotData> {
   const fields = 'id,code,name,venue,status,schedule_published,tz,start_date,end_date,kit_rule,reg_open_at,reg_close_at,contact_phone';
   const eventQuery = db.from('tournaments').select(fields).eq('demo', false);
   if (!userId) eventQuery.not('status','in','(BORRADOR,ARCHIVADO)');
@@ -166,6 +188,7 @@ async function load(db: SupabaseClient, userId: string | null, module: Module, s
   const roles = memberships
     .filter(row => row.tournament_id === null || row.tournament_id === tournament?.id)
     .map(row => row.role);
+  const module = selectedModule ?? entryModule(roles);
   const cashEnabled = roles.some(role => ['SUPERADMIN', 'DIRECTOR', 'CAJERO', 'MESA_TECNICA'].includes(role)) || !!profile;
   const result: PilotData = { tournament, managed, canCreate, isStaff: memberships.some(row => hasStaffRole(row.role)), profile, roles: [...new Set(roles)], categories: [], courts: new Map(), draws: [], charges: [], payments: [] };
   if (!tournament) return result;
@@ -220,10 +243,10 @@ function FloatingNav({ items, current, busy, onSelect }: {
           return (
             <button key={item.id} ref={isActive ? active : undefined} type="button" aria-label={item.label}
               aria-current={isActive ? 'page' : undefined} disabled={busy} onClick={() => onSelect(item.id)}
-              className={cx('flex shrink-0 items-center gap-2 rounded-full px-3.5 py-2.5 text-xs font-semibold transition focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-lime',
+              className={cx('flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-2 rounded-full px-3.5 py-2.5 text-xs font-semibold transition focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-lime',
                 isActive ? 'bg-lime text-ink' : 'text-white/60 hover:bg-white/5 hover:text-paper', busy && 'opacity-60')}>
               <Icon size={16} aria-hidden="true" />
-              <span className={isActive ? 'inline' : 'hidden lg:inline'}>{item.label}</span>
+              <span className="inline">{item.label}</span>
             </button>
           );
         })}
@@ -293,18 +316,49 @@ export default function PilotApp({ db }: { db: SupabaseClient }) {
   }, [db]);
 
   useEffect(() => {
-    if (!userId) return;
-    const request = new AbortController();
-    void (async () => {
+    if (!userId) { setAccess(undefined); return; }
+    let disposed = false;
+    let request: AbortController | undefined;
+    const refresh = async () => {
+      if (disposed || request) return;
+      const current = new AbortController();
+      request = current;
+      const timeout = window.setTimeout(() => current.abort(), 15000);
+      let rows: Membership[] | null = null;
       try {
         const result = await db.from('staff_members').select('role,tournament_id')
-          .eq('auth_user_id', userId).abortSignal(request.signal).returns<Membership[]>();
-        if (!request.signal.aborted) setAccess({ userId, memberships: result.error ? null : result.data ?? [] });
+          .eq('auth_user_id', userId).abortSignal(current.signal).returns<Membership[]>();
+        if (!result.error && !current.signal.aborted) rows = result.data ?? [];
       } catch {
-        if (!request.signal.aborted) setAccess({ userId, memberships: null });
+        // Un error de red no equivale a una cuenta sin roles.
+      } finally {
+        window.clearTimeout(timeout);
+        request = undefined;
       }
-    })();
-    return () => request.abort();
+      if (disposed) return;
+      const memberships = rows;
+      setAccess(previous => {
+        if (previous?.userId === userId && previous.memberships) {
+          if (memberships && accessKey(previous.memberships) === accessKey(memberships)) return previous;
+          if (!memberships && !previous.memberships.some(r => hasStaffRole(r.role))) return previous;
+        }
+        return { userId, memberships };
+      });
+    };
+    const foreground = () => { if (document.visibilityState !== 'hidden') void refresh(); };
+    void refresh();
+    const interval = window.setInterval(foreground, 30000);
+    window.addEventListener('focus', foreground);
+    window.addEventListener('online', foreground);
+    document.addEventListener('visibilitychange', foreground);
+    return () => {
+      disposed = true;
+      request?.abort();
+      window.clearInterval(interval);
+      window.removeEventListener('focus', foreground);
+      window.removeEventListener('online', foreground);
+      document.removeEventListener('visibilitychange', foreground);
+    };
   }, [db, userId, accessRetry]);
 
   async function authenticate(event: FormEvent<HTMLFormElement>) {
@@ -372,8 +426,8 @@ export default function PilotApp({ db }: { db: SupabaseClient }) {
               {discipline ? `Volver a ${discipline.name}` : 'Disciplinas'}
             </Link>}
             {session ? <>
-              {isStaff && view==='home' && <button type="button" className="btn-ghost btn-sm" disabled={pending} onClick={openPanel}>Panel</button>}
-              {view!=='profile' && <button type="button" className="btn-ghost btn-sm" aria-label="Mi perfil" disabled={pending} onClick={openProfile}>
+              {isStaff && (view==='home' || view==='profile' || !!publicEvent) && <button type="button" className="btn-ghost btn-sm" disabled={pending} onClick={openPanel}>Panel</button>}
+              {view!=='profile' && !isStaff && <button type="button" className="btn-ghost btn-sm" aria-label="Mi perfil" disabled={pending} onClick={openProfile}>
                 <UserRound size={15} aria-hidden="true" /><span className="hidden sm:inline">Mi perfil</span>
               </button>}
               <button type="button" className="btn-ghost btn-sm shrink-0" aria-label="Cerrar sesión" disabled={pending} onClick={() => void signOut()}>
@@ -412,7 +466,7 @@ export default function PilotApp({ db }: { db: SupabaseClient }) {
             <p role="alert">No pudimos verificar el acceso de tu cuenta.</p>
             <button type="button" className="btn-ghost" onClick={() => { setAccess(undefined); retryAccess(value => value + 1); }}>Reintentar</button>
           </Card> : <p role="status">Comprobando acceso…</p>
-        ) : <TournamentDesk key={`${session?.user.id ?? 'public'}:${view}:${publicEvent?.id ?? 'default'}`}
+        ) : <TournamentDesk key={`${session?.user.id ?? 'public'}:${view}:${publicEvent?.id ?? 'default'}:${publicEvent ? '' : accessKey(currentAccess?.memberships ?? [])}`}
           signedIn={!!session} db={db} user={publicEvent ? null : session?.user ?? null}
           memberships={publicEvent ? NO_MEMBERSHIPS : currentAccess?.memberships ?? NO_MEMBERSHIPS} firstTournament={view==='event' ? publicEvent?.id : undefined}
           registrationRequested={view==='event' && !!publicEvent?.registration} profileOnly={view==='profile'}
@@ -432,7 +486,8 @@ function TournamentDesk({ db, signedIn, user, memberships, firstTournament, regi
   const [data, setData] = useState<PilotData | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [module, setModule] = useState<Module>('panel');
+  const [selectedModule, setModule] = useState<Module>();
+  const module = selectedModule ?? entryModule(data?.roles ?? []);
   const [revision, setRevision] = useState(0);
   const [selectedTournament, setSelectedTournament] = useState(firstTournament ?? '');
   const [management, setManagement] = useState<'create'|'edit'>();
@@ -448,12 +503,12 @@ function TournamentDesk({ db, signedIn, user, memberships, firstTournament, regi
     let active = true;
     setLoading(true);
     setError('');
-    void load(db,userId,module,selectedTournament,profileOnly,memberships)
+    void load(db,userId,selectedModule,selectedTournament,profileOnly,memberships)
       .then(next => { if (active) setData(next); })
       .catch(error => { if (active) { setData(null); setError(message(error)); } })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [db,module,revision,userId,selectedTournament,profileOnly,memberships]);
+  }, [db,selectedModule,revision,userId,selectedTournament,profileOnly,memberships]);
 
   async function act(name: string, params: Record<string, unknown>, success: (result: unknown) => string): Promise<boolean> {
     setBusy(true);
@@ -483,7 +538,7 @@ function TournamentDesk({ db, signedIn, user, memberships, firstTournament, regi
     setSelectedTournament(id);
     setResultCategory('');
     setCashPair('');
-    setModule('panel');
+    setModule(undefined);
     setLoading(true);
     setData(null);
   }
@@ -541,6 +596,7 @@ function TournamentDesk({ db, signedIn, user, memberships, firstTournament, regi
   const disabled = busy || loading;
   const modules: ModuleItem[] = [
     { id: 'panel', label: userId ? 'Panel' : 'Resumen', visible: true },
+    { id: 'personal', label: 'Personal', visible: data.canCreate },
     { id: 'parejas', label: data.profile && !data.roles.length ? 'Mis inscripciones' : 'Parejas', visible: !!canSeePairs },
     { id: 'cuadros', label: 'Cuadros', visible: data.roles.some(role => DRAW_ROLES.includes(role)) },
     { id: 'partidos', label: 'Partidos', visible: true },
@@ -551,11 +607,13 @@ function TournamentDesk({ db, signedIn, user, memberships, firstTournament, regi
     { id: 'caja', label: 'Caja', visible: !!canSeeCash },
   ];
 
-  const dashboardDestinations = (['horarios','partidos','mesa','caja','kits'] as const)
-    .filter(id => modules.some(item => item.id===id && item.visible));
+  const dashboardDestinations = (['mesa','kits','caja','cuadros','partidos','resultados','horarios','parejas','personal'] as const)
+    .filter(id => modules.some(item => item.id===id && item.visible)
+      && (!['horarios','partidos'].includes(id) || canSeeSchedule));
 
   function openModule(next: Module, preferred = '') {
-    if (next === module) return;
+    if (next === module || !modules.some(item => item.id===next && item.visible)) return;
+    window.scrollTo(0,0);
     setResultCategory(next === 'resultados' ? preferred : '');
     setCashPair(next === 'caja' ? preferred : '');
     setLoading(true);
@@ -566,14 +624,21 @@ function TournamentDesk({ db, signedIn, user, memberships, firstTournament, regi
   return <>
     <section className="space-y-2">
       <p className="label">{roleLabel || ROLE_LABEL.PUBLICO}</p>
-      <h1 className="h-display text-2xl sm:text-4xl">{t.name}</h1>
+      <h1 className="h-display text-2xl [overflow-wrap:anywhere] sm:text-4xl">{t.name}</h1>
       <p className="text-white/70">{t.venue} · {TSTATUS_LABEL[t.status]}</p>
+      {module !== 'panel' && data.managed.length > 1 &&
+        <button type="button" className="btn-ghost min-h-[44px]" disabled={disabled} onClick={() => chooseTournament('')}>Cambiar torneo</button>}
       {userId && !data.roles.length && !data.profile && <p className="text-white/70">Completa tu perfil para entrar como jugador.</p>}
       <button className="btn-ghost btn-sm" disabled={disabled} onClick={() => setRevision(value => value + 1)}>{loading ? 'Actualizando…' : 'Actualizar'}</button>
     </section>
     {notice && <p className="text-lime" role="status">{notice}</p>}
     {error && <p className="text-bad" role="alert">{error}</p>}
     {loading && <p role="status" className="text-sm text-white/60">Cargando módulo…</p>}
+    {module === 'personal' && data.canCreate && <StaffManagement key={t.id + '-' + revision}
+      db={db} tournament={t.id} title={t.name} timeZone={t.tz} />}
+    {module === 'panel' && data.roles.some(role => [...DRAW_ROLES,'MESA_TECNICA','RESULTADOS','CAJERO','KITS'].includes(role)) &&
+      <LiveDashboard key={`dashboard-${t.id}`} db={db} tournament={t} revision={revision} roles={data.roles} destinations={dashboardDestinations}
+        canRegisterPayment={canOperateCash} open={openModule} />}
     {module === 'panel' && data.canCreate && <ProfileQueue db={db} />}
     {module === 'panel' && canManage && <Card className="space-y-3">
       <h2 className="h-display text-base">Gestión de torneos</h2>
@@ -589,6 +654,7 @@ function TournamentDesk({ db, signedIn, user, memberships, firstTournament, regi
       {canEdit && !loading && ['BORRADOR','INSCRIPCIONES_ABIERTAS','INSCRIPCIONES_CERRADAS'].includes(t.status) &&
         <RegistrationPanel key={t.id} db={db} event={t} disabled={disabled} edit={() => setManagement('edit')} />}
       <div className="flex flex-wrap gap-2">
+        {data.canCreate && <button type="button" className="btn-ghost min-h-[44px]" disabled={disabled} onClick={() => openModule('personal')}>Gestionar personal</button>}
         {data.canCreate && <button type="button" className="btn-lime btn-sm" disabled={disabled} onClick={() => setManagement('create')}>Crear torneo</button>}
         {canEdit && <button type="button" className="btn-ghost btn-sm" disabled={disabled} onClick={() => setManagement('edit')}>Editar torneo</button>}
       </div>
@@ -601,12 +667,12 @@ function TournamentDesk({ db, signedIn, user, memberships, firstTournament, regi
         signedIn={signedIn} onProfile={onProfile} />}
     {module==='parejas' && direct && <Enrollment key={t.id} db={db} tournament={t.id} title={t.name}
       categories={data.categories} admin signedIn onChange={()=>setRevision(x=>x+1)} />}
-    {module === 'panel' && <Card className="space-y-3">
+    {module === 'panel' && !data.isStaff && <Card className="space-y-3">
       <h2 className="h-display text-lg">Partidos y horarios</h2>
       {canSeeSchedule ? <div className="flex flex-wrap gap-2">
         <button type="button" className="btn-ghost btn-sm" onClick={() => openModule('partidos')}>Ver partidos</button>
         <button type="button" className="btn-lime btn-sm" onClick={() => openModule('horarios')}>Ver horarios</button>
-      </div> : <p className="text-sm text-white/70">La organización todavía no ha publicado el calendario.</p>}
+      </div> : <p className="text-sm text-white/70">{registrationOpen(t) ? 'El calendario de partidos se publicará después. Puedes inscribirte y marcar tu disponibilidad desde el formulario.' : 'La organización todavía no ha publicado el calendario.'}</p>}
     </Card>}
     {module === 'panel' && onboarding}
     {module === 'panel' && data.profile && <PlayerIdentity profile={data.profile} />}
@@ -621,7 +687,11 @@ function TournamentDesk({ db, signedIn, user, memberships, firstTournament, regi
         openCash={cashStaff ? pairId => openModule('caja',pairId) : undefined} db={db} mode={module} tournament={t.id} timeZone={t.tz} rule={t.kit_rule}
         titles={titles} revision={revision} canManageStock={data.roles.some(role => role==='SUPERADMIN' || role==='DIRECTOR')} />}
     {module === 'cuadros' && !loading && modules.some(item => item.id === 'cuadros' && item.visible) &&
-      <DrawDisplay db={db} tournamentId={t.id} draws={data.draws} titles={titles} courts={data.courts} timeZone={t.tz} revision={revision} />}
+      <div className="space-y-4">
+       {data.roles.some(role=>['SUPERADMIN','DIRECTOR','ARBITRO_PRINCIPAL'].includes(role)) && !['FINALIZADO','ARCHIVADO','BORRADOR'].includes(t.status) &&
+         <DrawPlanner director={data.roles.some(role=>role==='SUPERADMIN'||role==='DIRECTOR')} db={db} tournament={t.id} titles={titles} refresh={()=>setRevision(v=>v+1)}/>}
+       {(data.draws.length>0||!data.roles.some(role=>['SUPERADMIN','DIRECTOR','ARBITRO_PRINCIPAL'].includes(role)))&&<DrawDisplay db={db} tournamentId={t.id} draws={data.draws} titles={titles} courts={data.courts} timeZone={t.tz} revision={revision}/>}
+      </div>}
     {module === 'resultados' && !loading && modules.some(item => item.id === 'resultados' && item.visible) &&
       <ResultsDisplay db={db} tournamentId={t.id} categories={resultCategories} courts={data.courts}
         timeZone={t.tz} roles={data.roles} revision={revision} />}
@@ -640,9 +710,6 @@ function TournamentDesk({ db, signedIn, user, memberships, firstTournament, regi
         {data.payments.map(payment => <li key={payment.id}>{payment.method.replaceAll('_',' ')} · USD {(payment.usd_equiv_cents / 100).toFixed(2)} · {payment.status}</li>)}
       </ul>
     </Card>}
-    {module === 'panel' && data.roles.some(role => [...DRAW_ROLES,'MESA_TECNICA','RESULTADOS','CAJERO','KITS'].includes(role)) &&
-      <LiveDashboard key={`dashboard-${t.id}`} db={db} tournament={t} revision={revision} destinations={dashboardDestinations}
-        canRegisterPayment={canOperateCash} open={openModule} />}
     {module === 'panel' && <Card className="space-y-3">
       <h2 className="h-display text-xl">Categorías</h2>
       <p className="text-sm text-white/65">{data.categories.length} categorías · {data.courts.size} canchas</p>

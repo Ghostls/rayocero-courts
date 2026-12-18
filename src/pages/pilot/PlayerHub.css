@@ -151,3 +151,86 @@
   .player-hub button:not(:disabled):hover { border-color:var(--player-accent); }
   .player-nav button:hover { background:#ffffff19; }
 }
+
+/* 05.1 · Credencial y actividad */
+.player-hub {
+  --player-accent:#cefa48;
+  --player-muted:#b8c4c0;
+  --player-border:#34403f;
+  --player-ink:#111615;
+  width:100%;
+  min-width:0;
+  overflow-wrap:anywhere;
+}
+.player-hub .player-hero {
+  isolation:isolate;
+  position:relative;
+  overflow:hidden;
+  grid-template-columns:minmax(0,1fr);
+  gap:.75rem;
+  padding: .8rem clamp(1rem,3vw,2rem) 1.15rem;
+  background:linear-gradient(117deg,#1a2221 10%,#101719 72%,#25352a);
+  background:radial-gradient(ellipse at 105% 38%,color-mix(in srgb,var(--player-glow) 30%,transparent),transparent 59%),linear-gradient(117deg,#1a2221,#101719);
+  box-shadow:inset 0 1px 0 #ffffff19,0 18px 55px #0003;
+}
+.rc-tracks{position:absolute;right:-5%;top:-2%;height:108%;max-width:none;z-index:-1;color:var(--player-accent);opacity:.35;pointer-events:none;mask-image:linear-gradient(to right,transparent 32%,black 94%)}
+.rc-idtop,.rc-idrow,.rc-strip,.rc-kicker,.rc-companion,.rc-rating{display:flex;align-items:center;gap:.65rem;min-width:0}
+.rc-idtop{justify-content:space-between}
+.rc-kicker{font-size:.68rem;letter-spacing:.13em;color:var(--player-accent);font-weight:800;text-transform:uppercase;gap:.4rem}
+.rc-idrow{gap:clamp(.78rem,3vw,1.6rem)}
+.rc-idrow .player-avatar{position:relative;flex:none;width:clamp(3.8rem,17vw,6.8rem);border-radius:50%;background:#202c29;box-shadow:0 0 0 4px #ffffff0a}
+.player-avatar img{position:absolute;width:100%;height:100%;inset:0;border-radius:50%;object-fit:cover}
+.player-avatar span{display:grid;place-items:center;position:absolute;right:-.18rem;bottom:-.1rem;background:var(--player-accent);color:#141a19;border:2px solid #151a19;border-radius:50%;width:1.65rem;height:1.65rem}
+.rc-idrow .player-hero__copy{min-width:0;text-shadow:0 1px 6px #0008}
+.rc-idrow h1{font-size:clamp(1.48rem,5.5vw,3.35rem);line-height:1.05;letter-spacing:-.045em;text-wrap:balance}
+.rc-idrow p{font-size:.83rem;color:#d2dcd7;margin-top:.35rem}
+.rc-idrow .rc-code{font-size:.73rem;font-family:ui-monospace,monospace;letter-spacing:.065em}
+.player-hero .player-bio{white-space:pre-wrap;font-size:.88rem;color:#dce5e1;max-width:65ch}
+.rc-strip {margin-top:.5rem;border-top:1px solid #ffffff24;display:grid;grid-template-columns:1fr 1fr minmax(4.5rem,.92fr);padding-top:.95rem;gap:.45rem}
+.rc-stat{min-width:0;text-align:left;font-size:.72rem;line-height:1.25;color:#d8e0dd;min-height:48px}
+.rc-stat strong{display:block;font-size:1.55rem;color:#fff;line-height:1.15;font-variant-numeric:tabular-nums}
+.rc-pass{background:var(--player-accent);color:#121914;display:flex;align-items:center;justify-content:center;gap:.28rem;flex-direction:column;padding:.54rem .4rem;border-radius:1rem;font-size:.78rem;font-weight:800;min-height:48px;box-shadow:inset 0 1px 1px #ffffffab}
+.player-hub .player-nav{grid-template-columns:repeat(5,minmax(0,1fr));gap:0}
+.player-hub .player-nav button{min-width:0;font-size:clamp(.59rem,2.55vw,.8rem);padding:.18rem .04rem}
+.player-hub .player-nav button[aria-current]{background:var(--player-accent);color:var(--player-ink)}
+.player-nav button[aria-current] i{background:#13231a}
+.player-hub .player-content{padding-bottom:calc(6rem + env(safe-area-inset-bottom,0px));grid-template-columns:minmax(0,1fr)}
+.player-hub .player-content>*{min-width:0}
+.player-hub .player-quick button{border-radius:1rem;min-width:0;background:#1a2021}
+.player-hub .player-quick button>span{min-width:0}
+.player-hub .player-button{max-width:100%;line-height:1.25;padding-block:.4rem}
+.rc-list,.rc-entry,.rc-events{display:grid;gap:.8rem;grid-template-columns:minmax(0,1fr);min-width:0}
+.rc-entry{gap:.55rem;align-content:start}
+.rc-entry h3,.rc-events strong{font-size:1.07rem;letter-spacing:-.025em}
+.rc-entry .player-chip{font-size:.72rem}
+.rc-companion{font-size:.87rem}
+.rc-companion svg,.rc-rating svg{color:var(--player-accent);flex:none}
+.rc-amount{display:grid;gap:.4rem;background:#0003;border:1px solid #ffffff1a;border-radius:1rem;padding:.8rem;font-size:.82rem;font-variant-numeric:tabular-nums}
+.rc-amount strong,.rc-rating strong{color:var(--player-accent)}
+.rc-amount[data-due="true"] strong{color:#ffd191}
+.rc-amount b{font-size:1.1rem}
+.rc-rating strong{font-size:1.35rem;margin-left:auto}
+.rc-rating{flex-wrap:wrap}
+.rc-rating>div{flex:1 1 8rem;min-width:0}
+.rc-segment{display:flex;border-radius:1.2rem;gap:.25rem;padding:.26rem;background:#161c1d;border:1px solid #ffffff1a}
+.rc-segment button{flex:1;min-height:44px;min-width:0;font-size:.79rem;font-weight:700;color:#d1dad7;border-radius:1rem}
+.rc-segment button[aria-pressed="true"]{color:var(--player-ink);background:var(--player-accent)}
+.rc-events .rc-event{display:grid;gap:.75rem;border-top:1px solid #ffffff20;padding-top:.9rem;align-items:center}
+.rc-event .btn-lime{background:var(--player-accent);min-height:46px;justify-content:center}
+.rc-events .btn-ghost{min-height:44px;justify-self:start}
+.player-hub .player-game{position:relative;overflow:hidden;border-top:2px solid var(--player-accent)}
+.player-hub .player-game h3{font-size:clamp(1.22rem,4vw,1.7rem);letter-spacing:-.03em}
+.player-hub .player-meta{gap:.55rem 1rem}
+.player-hub .player-qr{overflow-y:auto;max-height:90vh;max-height:90dvh}
+.player-hub :is(select,summary,a):focus-visible{outline:2px solid var(--player-accent);outline-offset:3px}
+.player-hub :is(input,select,textarea){min-width:0;max-width:100%;font-size:1rem}
+@media(max-width:380px){.player-quick button>svg:last-child{display:none}.player-hub .player-quick button{padding:.55rem .4rem;gap:.28rem}.rc-idrow h1{font-size:1.35rem}.player-hub .player-nav{inset-inline:.35rem}}
+@media(min-width:32rem){.rc-events .rc-event{grid-template-columns:minmax(0,1fr) auto}.rc-strip{grid-template-columns:1fr 1fr minmax(8rem,.75fr)}.rc-pass{flex-direction:row;gap:.65rem;font-size:.9rem}.rc-stat{font-size:.85rem}.rc-tracks{opacity:.55}}
+@media(min-width:52rem){
+  .player-hub .player-nav{grid-template-columns:1fr;gap:.25rem}
+  .player-hub .player-nav button{padding:.82rem;font-size:.9rem}
+  .player-hub .player-content{padding-bottom:1rem}
+  .rc-strip{max-width:36rem}
+  .rc-tracks{opacity:.8;right:-1%}
+  .player-hub .player-hero{gap:1rem;padding-block:1.2rem 1.6rem}
+}

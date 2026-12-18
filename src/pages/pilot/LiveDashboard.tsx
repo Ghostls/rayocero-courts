@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { ArrowRight, CalendarDays, ChevronLeft, ChevronRight, CircleAlert, Gift, RefreshCw, Swords, Users, Wallet } from 'lucide-react';
 import { addDays, fmtDateLong, fmtTime } from '../../lib/time';
+import type { Role } from '../../types';
+import { ROLE_LABEL } from '../../lib/rbac';
 import { Card, Chip } from '../../ui/kit';
 
 interface EventInfo { id: string; start_date: string; end_date: string; tz: string }
@@ -22,16 +24,31 @@ interface Snapshot {
   courts: Court[]; upcoming: Game[]; active_games: Game[]; pending_start: Game[];
 }
 
-type Destination = 'horarios' | 'partidos' | 'mesa' | 'caja' | 'kits';
+const tasks = {
+  mesa: 'Mesa técnica', kits: 'Entregar kits', caja: 'Caja', cuadros: 'Cuadros',
+  partidos: 'Partidos', resultados: 'Resultados', horarios: 'Horarios',
+  parejas: 'Parejas', personal: 'Personal',
+};
+type Destination = keyof typeof tasks;
+
+function priorities(roles: Role[]): Destination[] {
+  if (roles.includes('SUPERADMIN')) return ['personal','cuadros','horarios','caja'];
+  if (roles.includes('DIRECTOR')) return ['cuadros','horarios','partidos','parejas'];
+  const byRole: Partial<Record<Role, Destination>> = {
+    MESA_TECNICA:'mesa', KITS:'kits', CAJERO:'caja', RESULTADOS:'resultados',
+    ARBITRO_PRINCIPAL:'cuadros', ARBITRO_PADEL:'partidos', ARBITRO_BT:'partidos',
+  };
+  return roles.flatMap(role => byRole[role] ?? []);
+}
 const STATES: Record<string,string> = {
   PROGRAMADO:'Programado',LLAMADO:'Llamado',EN_CANCHA:'En cancha',EN_CURSO:'En juego',
 };
 const team = (label: string | null) => label ?? 'Pareja por definir';
 const cashAmount = (cents: number) => (cents/100).toLocaleString('es-VE',{minimumFractionDigits:2,maximumFractionDigits:2});
 
-export function LiveDashboard({ db, tournament, revision, destinations, canRegisterPayment, open }: {
+export function LiveDashboard({ db, tournament, revision, roles, destinations, canRegisterPayment, open }: {
   db: SupabaseClient; tournament: EventInfo; revision: number;
-  destinations: readonly Destination[]; canRegisterPayment: boolean; open: (where: Destination) => void;
+  roles: Role[]; destinations: readonly Destination[]; canRegisterPayment: boolean; open: (where: Destination) => void;
 }) {
   const [day,setDay] = useState('');
   const [retry,setRetry] = useState(0);
@@ -50,6 +67,7 @@ export function LiveDashboard({ db, tournament, revision, destinations, canRegis
       reading=true;
       try {
         const reply = await db.rpc('courts_live_dashboard',{p_tournament:id,p_day:day || null}).abortSignal(controller.signal);
+        if (reply.error?.code === '42501' && !controller.signal.aborted) setSnapshot(undefined);
         if (reply.error) throw new Error(reply.error.code==='PGRST202' || reply.error.code==='42883'
           ? 'Aplica la migración 017 para activar el panel operativo.' : reply.error.message);
         if (!reply.data) throw new Error('No se recibió el resumen del torneo.');
@@ -79,13 +97,25 @@ export function LiveDashboard({ db, tournament, revision, destinations, canRegis
     };
   },[db,id,day,revision,retry]);
 
-  const data = snapshot?.selection===day ? snapshot.data : undefined;
+  const available = new Set(destinations);
+  const preferred = new Set(priorities(roles).filter(key => available.has(key)));
+  const ordered = [...new Set([...preferred, ...destinations])];
+  const title = roles.includes('SUPERADMIN') ? 'Control del torneo'
+    : roles.includes('DIRECTOR') ? 'Dirección del torneo'
+    : roles.length===1 ? ROLE_LABEL[roles[0]] : 'Mis funciones';
+  const raw = snapshot?.selection===day ? snapshot.data : undefined;
+  const data = raw && {
+    ...raw,
+    schedule: available.has('horarios') ? raw.schedule : null,
+    roster: available.has('mesa') || available.has('kits') ? raw.roster : null,
+    cash: available.has('caja') ? raw.cash : null,
+    kits: available.has('kits') ? raw.kits : null,
+  };
   const selected = day || data?.day || '';
   const done = data?.schedule?.finished ?? 0;
   const total = data?.schedule?.total ?? 0;
   const pct = total ? Math.round(100*done/total) : 0;
   const time = (value: string) => fmtTime(Date.parse(value),tournament.tz);
-  const available = new Set(destinations);
   const openSchedule = available.has('horarios') ? 'horarios' : null;
   const agenda = data ? [
     { title:'En cancha y en juego', games:data.active_games, showEmpty:false },
@@ -105,15 +135,21 @@ export function LiveDashboard({ db, tournament, revision, destinations, canRegis
       <div aria-hidden="true" className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_90%_10%,rgba(198,241,53,.17),transparent_58%)]" />
       <div className="relative grid gap-5 p-5 sm:p-7 lg:grid-cols-[1fr_15rem] lg:items-center">
         <div className="min-w-0">
-          <h2 className="h-display text-3xl sm:text-5xl">Panel operativo</h2>
+          <h2 className="h-display text-2xl [overflow-wrap:anywhere] sm:text-4xl">{title}</h2>
+          <div aria-label="Accesos de mi equipo" className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3">
+            {ordered.map(task => <button type="button" key={task} onClick={() => open(task)}
+              className={`flex min-h-[52px] min-w-0 items-center justify-between gap-1 rounded-2xl border px-3 py-2 text-left text-sm font-semibold [overflow-wrap:anywhere] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-lime ${preferred.has(task) ? 'border-lime/40 bg-lime/10 text-lime' : 'border-white/10 bg-white/5 text-white'}`}>
+              {tasks[task]}<ArrowRight size={15} className="shrink-0" aria-hidden />
+            </button>)}
+          </div>
           {selected && <p className="mt-2 text-sm capitalize text-white/75">{fmtDateLong(selected)}</p>}
           <div className="mt-4 flex flex-wrap items-center gap-2">
             {data?.schedule?.live ? <Chip tone="lime"><span className="live-dot motion-reduce:animate-none" aria-hidden="true" />{data.schedule.live} en juego</Chip> : null}
-            {data && <span className="text-xs text-white/60">Actualizado a las {time(data.as_of)}</span>}
+            {data && <span className="text-xs text-white/60">{error ? 'Última lectura válida' : 'Actualizado'} · {time(data.as_of)}</span>}
             <button type="button" className="btn-ghost btn-sm" disabled={loading} onClick={() => setRetry(x=>x+1)}>
               <RefreshCw size={14} aria-hidden="true" /> Actualizar panel
             </button>
-            {canRegisterPayment && <button type="button" className="btn-lime btn-sm" onClick={()=>open('caja')}>
+            {canRegisterPayment && available.has('caja') && <button type="button" className="btn-lime btn-sm" onClick={()=>open('caja')}>
               <Wallet size={14} aria-hidden="true" /> Registrar pago
             </button>}
           </div>

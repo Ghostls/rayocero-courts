@@ -1,7 +1,7 @@
 import { Card, Field } from '../../ui/kit';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { ArrowUpRight, Bell, CalendarDays, Check, ChevronRight, House, MapPin, QrCode, Settings2, UserRound } from 'lucide-react';
+import { Camera, Trophy, UsersRound, Zap, ArrowUpRight, Bell, CalendarDays, Check, ChevronRight, House, MapPin, QrCode, Settings2, UserRound } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import './PlayerHub.css';
 
@@ -37,7 +37,8 @@ type Notice = Omit<Game, 'opponent' | 'round_name'> & { key: string; read: boole
 interface Dashboard { preferences: Preferences; games: Game[]; notices: Notice[] }
 const tabs = [
   { id: 'inicio', label: 'Inicio', icon: House },
-  { id: 'juegos', label: 'Mis juegos', icon: CalendarDays },
+  { id: 'torneos', label: 'Torneos', icon: Trophy },
+  { id: 'juegos', label: 'Juegos', icon: CalendarDays },
   { id: 'avisos', label: 'Avisos', icon: Bell },
   { id: 'perfil', label: 'Perfil', icon: UserRound },
 ] as const;
@@ -128,16 +129,79 @@ export function PlayerOpenEvents({ db, onTournament }: OpenEventsProps) {
       document.removeEventListener('visibilitychange',visible);
     };
   },[db,retry]);
-  return <Card className="space-y-3">
-    <h2 className="h-display text-xl">Torneos con inscripción abierta</h2>
+  return <Card className="rc-events space-y-3">
+    <h2 className="h-display text-xl">Inscripciones abiertas</h2>
     {error ? <p role="alert">{error}</p> : !rows ? <p role="status">Consultando torneos…</p>
       : rows.length === 0 ? <p>En este momento no hay torneos con inscripción abierta.</p>
-      : rows.map(t => <div key={t.id} className="flex flex-wrap items-center justify-between gap-3">
+      : rows.map(t => <div key={t.id} className="rc-event flex flex-wrap items-center justify-between gap-3">
         <div><strong>{t.name}</strong><p className="text-sm">{[t.city,t.start_date.split('-').reverse().join('/')].filter(Boolean).join(' · ')}</p></div>
         <button type="button" className="btn-lime" onClick={() => onTournament(t.id,true)}>Inscribirme</button>
       </div>)}
     <button type="button" className="btn-ghost btn-sm" onClick={() => setRetry(n=>n+1)}>Actualizar torneos</button>
   </Card>;
+}
+
+interface Entry {
+  id: string; tournament: string; name: string; category: string; sport: string;
+  start: string; end: string; past: boolean; archived: boolean; status: string;
+  partner: string | null; arrival: boolean; payment: string | null;
+  fee: number; paid: number; due: number; points: number | null; placement: string | null;
+}
+interface Athlete { player: string; rating: number; entries: Entry[] }
+const registrationLabels: Record<string,string> = {
+  CONFIRMADA_SIN_PAGO:'Confirmada', PAGO_PARCIAL:'Confirmada', PAGADA:'Confirmada',
+  LISTA_ESPERA:'Lista de espera', INICIADA:'Iniciada', CANCELADA:'Cancelada', RETIRADA:'Retirada',
+  PENDIENTE_CONFIRMACION:'Por confirmar', PENDIENTE_PAREJA:'Falta pareja',
+};
+const usd = (value: number) => 'USD ' + (value/100).toLocaleString('es-VE',{minimumFractionDigits:2,maximumFractionDigits:2});
+const shortDate = (value: string) => new Date(value+'T12:00:00Z').toLocaleDateString('es-VE',{timeZone:'UTC',day:'numeric',month:'short',year:'numeric'});
+
+function EntryCard({entry:e,open}:{entry:Entry;open:(id:string)=>void}) {
+  const review = e.payment==='Consultar con Caja';
+  return <article className="player-card rc-entry">
+    <div className="player-inline">
+      <span className="rc-kicker">{e.sport==='PADEL'?'Pádel':e.sport.replaceAll('_',' ')} · {e.category}</span>
+      <span className="player-chip">{registrationLabels[e.status] ?? e.status}</span>
+    </div>
+    <h3>{e.name}</h3>
+    <p className="player-status">{shortDate(e.start)} – {shortDate(e.end)}</p>
+    {e.partner && <p className="rc-companion"><UsersRound size={17} aria-hidden />{e.partner}</p>}
+    {(e.placement || e.points!==null) && <p className="rc-companion"><Trophy size={17} aria-hidden />
+      {[e.placement,e.points!==null ? e.points+' pts' : ''].filter(Boolean).join(' · ')}</p>}
+    {e.payment && <div className="rc-amount" data-due={e.due>0 || review}>
+      <div className="player-inline"><span>Pago de pareja</span><strong>{e.payment}</strong></div>
+      {!review && <><div className="player-inline"><span>Saldo</span><b>{usd(e.due)}</b></div>
+        <p className="player-status">Acreditado {usd(e.paid)} de {usd(e.fee)}</p></>}
+    </div>}
+    <div className="player-inline">
+      {e.arrival && <span className="rc-companion"><Check size={17} />Llegada registrada</span>}
+      {!e.archived && <button type="button" className="player-button" onClick={()=>open(e.tournament)}>
+        Ver torneo <ArrowUpRight size={16} aria-hidden /></button>}
+    </div>
+  </article>;
+}
+
+async function portraitFile(file:File) {
+  if (!['image/jpeg','image/png','image/webp'].includes(file.type) || file.size>8*1024*1024)
+    throw new Error('Elige una imagen JPG, PNG o WebP de hasta 8 MB.');
+  const url=URL.createObjectURL(file);
+  try {
+    const img=new Image();
+    img.src=url;
+    await img.decode();
+    const side=Math.min(img.naturalWidth,img.naturalHeight);
+    const canvas=document.createElement('canvas');
+    canvas.width=canvas.height=320;
+    const ctx=canvas.getContext('2d');
+    if (!ctx || !side) throw new Error('No se pudo preparar la foto.');
+    ctx.fillStyle='#151c1d';ctx.fillRect(0,0,320,320);
+    ctx.drawImage(img,(img.naturalWidth-side)/2,(img.naturalHeight-side)/2,side,side,0,0,320,320);
+    for (const quality of [0.86,0.7,0.5]) {
+      const jpeg=canvas.toDataURL('image/jpeg',quality).split(',')[1];
+      if (jpeg && jpeg.length<=131072) return jpeg;
+    }
+    throw new Error('Prueba con una imagen de menor tamaño.');
+  } finally { URL.revokeObjectURL(url); }
 }
 
 export default function PlayerHub({ db, profile, onTournament }: {
@@ -149,6 +213,74 @@ export default function PlayerHub({ db, profile, onTournament }: {
   const [action, setAction] = useState('');
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
+  const [athlete,setAthlete]=useState<Athlete>();
+  const [accountError,setAccountError]=useState('');
+  const [history,setHistory]=useState(false);
+  const [gamesView,setGamesView]=useState<'all'|'upcoming'|'finished'>('all');
+  const [photo,setPhoto]=useState('');
+  const [photoBusy,setPhotoBusy]=useState(true);
+  const [photoMessage,setPhotoMessage]=useState('');
+  const file=useRef<HTMLInputElement>(null);
+
+  useEffect(()=>{
+    const controller=new AbortController();
+    let reading=false;
+    async function update() {
+      if (reading || document.hidden || controller.signal.aborted) return;
+      reading=true;
+      try {
+        const {data:info,error:failure}=await db.rpc('rc051_athlete').abortSignal(controller.signal);
+        if (controller.signal.aborted) return;
+        if (failure || info?.player!==profile.id || !Array.isArray(info.entries)) throw new Error();
+        setAthlete(info as Athlete);
+        setAccountError('');
+      } catch {
+        if (!controller.signal.aborted) {
+          setAthlete(undefined);
+          setAccountError('No pudimos consultar tus inscripciones y saldos.');
+        }
+      } finally { reading=false; }
+    }
+    void update();
+    const timer=window.setInterval(update,60000);
+    window.addEventListener('focus',update);
+    window.addEventListener('online',update);
+    document.addEventListener('visibilitychange',update);
+    return ()=>{
+      controller.abort();window.clearInterval(timer);
+      window.removeEventListener('focus',update);
+      window.removeEventListener('online',update);
+      document.removeEventListener('visibilitychange',update);
+    };
+  },[db,profile.id,revision]);
+
+  useEffect(()=>{
+    const controller=new AbortController();
+    void (async()=>{
+      try {
+        const res=await db.rpc('rc051_portrait',{p_mode:'read',p_jpeg:null}).abortSignal(controller.signal);
+        if (res.error) throw res.error;
+        if (!controller.signal.aborted) setPhoto(res.data || '');
+      } catch {
+        if (!controller.signal.aborted) setPhotoMessage('No pudimos cargar tu foto.');
+      } finally { if (!controller.signal.aborted) setPhotoBusy(false); }
+    })();
+    return ()=>controller.abort();
+  },[db,profile.id]);
+
+  async function changePhoto(image?:File) {
+    if (photoBusy || (!image && !window.confirm('¿Quitar tu foto del perfil?'))) return;
+    setPhotoBusy(true);setPhotoMessage('');
+    try {
+      const encoded=image ? await portraitFile(image) : null;
+      const res=await db.rpc('rc051_portrait',{p_mode:image?'save':'remove',p_jpeg:encoded});
+      if (res.error) throw new Error('No se pudo guardar el cambio. Intenta de nuevo.');
+      setPhoto(res.data || '');
+      setPhotoMessage(image?'Foto guardada.':'Foto eliminada.');
+    } catch (e) {
+      setPhotoMessage(e instanceof Error && !(e instanceof DOMException) ? e.message : 'No se pudo procesar la imagen.');
+    } finally {setPhotoBusy(false);}
+  }
   const dialog = useRef<HTMLDialogElement>(null);
   const panel = useRef<HTMLHeadingElement>(null);
 
@@ -188,7 +320,7 @@ export default function PlayerHub({ db, profile, onTournament }: {
   function selectTab(next: Tab) {
     setAction('');
     setTab(next);
-    requestAnimationFrame(() => { panel.current?.focus({ preventScroll: true }); panel.current?.scrollIntoView({ block: 'start' }); });
+    requestAnimationFrame(() => { panel.current?.focus({ preventScroll: true }); panel.current?.scrollIntoView?.({ block: 'start' }); });
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {
@@ -229,25 +361,49 @@ export default function PlayerHub({ db, profile, onTournament }: {
   const start = (g: Game) => g.starts_at ? Date.parse(g.starts_at) : NaN;
   const now = Date.now();
   const upcoming = (data?.games ?? []).filter(g=>live.includes(g.status) ||
-    (g.status==='PROGRAMADO' && (!g.starts_at || start(g)>=now)))
+    (g.status==='PROGRAMADO' && (!Number.isFinite(start(g)) || start(g)>=now)))
     .sort((a,b)=>Number(live.includes(b.status))-Number(live.includes(a.status)) ||
       (Number.isFinite(start(a))?start(a):Infinity)-(Number.isFinite(start(b))?start(b):Infinity));
   const next = upcoming[0];
+  const activeEntries = (athlete?.entries ?? []).filter(e=>!e.past).sort((a,b)=>a.start.localeCompare(b.start));
+  const entries=history ? athlete?.entries.filter(e=>e.past) ?? [] : activeEntries;
+  const games=gamesView==='all' ? data?.games ?? [] : gamesView==='upcoming' ? upcoming :
+    (data?.games ?? []).filter(g=>['FINALIZADO','VALIDADO','WO','WALKOVER','RETIRADO'].includes(g.status));
   const open = (id: string) => onTournament(id, false);
   const section = tab === 'inicio' ? next && live.includes(next.status) ? 'En cancha o llamado' : 'Próximo juego' : tab === 'perfil' ? 'Mi perfil' : tabs.find(item => item.id === tab)?.label;
 
   return <div className="player-hub" data-accent={preferences?.accent ?? 'lime'}>
     <header className="player-hero player-card">
-      <div className="player-avatar" aria-hidden="true">{initials || 'R'}</div>
-      <div className="player-hero__copy">
-        <h1>{preferences?.display_name || `${profile.first_name} ${profile.last_name}`}</h1>
-        <p className="text-sm">Código de jugador · {profile.code}</p>
-        {preferences?.city && <p><MapPin size={14} aria-hidden="true" />{preferences.city}</p>}
-        {preferences?.bio && <p className="player-bio">{preferences.bio}</p>}
+      <svg aria-hidden="true" className="rc-tracks" viewBox="0 0 440 250" fill="none">
+        {Array.from({length:13},(_,i)=><path key={i} transform={`translate(${i*12} ${i*4})`}
+          d="M355 -55 L147 87 C30 165 45 251 220 232 L485 190"
+          stroke="currentColor" strokeWidth={i===4?5:1.3} opacity={i===4?1:0.52}/>)}
+      </svg>
+      <div className="rc-idtop">
+        <span className="rc-kicker"><Zap size={15} fill="currentColor" aria-hidden />Rayocero · Atleta</span>
+        <button type="button" className="player-icon" aria-label="Editar perfil" onClick={()=>selectTab('perfil')}><Settings2 aria-hidden /></button>
       </div>
-      <button type="button" className="player-icon" aria-label="Editar perfil" onClick={() => selectTab('perfil')}><Settings2 aria-hidden="true" /></button>
+      <div className="rc-idrow">
+        <button className="player-avatar" type="button" aria-label="Cambiar foto de perfil" onClick={()=>selectTab('perfil')}>
+          {photo ? <img src={'data:image/jpeg;base64,'+photo} alt="" /> : initials || 'R'}
+          <span><Camera size={14} aria-hidden /></span>
+        </button>
+        <div className="player-hero__copy">
+          <h1>{preferences?.display_name || [profile.first_name,profile.last_name].join(' ')}</h1>
+          {preferences?.city && <p><MapPin size={14} aria-hidden />{preferences.city}</p>}
+          <p className="rc-code">ID · {profile.code}</p>
+        </div>
+      </div>
+      {preferences?.bio && <p className="player-bio">{preferences.bio}</p>}
+      <div className="rc-strip">
+        <button type="button" className="rc-stat" onClick={()=>{setHistory(false);selectTab('torneos')}}>
+          <strong>{athlete ? activeEntries.length : '—'}</strong>Inscripciones activas</button>
+        <button type="button" className="rc-stat" onClick={()=>{setGamesView('upcoming');selectTab('juegos')}}>
+          <strong>{data ? upcoming.length : '—'}</strong>Próximos juegos</button>
+        <button type="button" className="rc-pass" onClick={()=>dialog.current?.showModal()}>
+          <QrCode size={24} aria-hidden />Mi QR</button>
+      </div>
     </header>
-
     <div className="player-layout">
       <nav className="player-nav" aria-label="Mi cuenta">
         {tabs.map(({ id, label, icon: Icon }) => <button key={id} type="button" onClick={() => selectTab(id)}
@@ -262,8 +418,8 @@ export default function PlayerHub({ db, profile, onTournament }: {
         {error && <div className="player-card player-inline"><span role="alert">{error}</span>
           <button type="button" className="player-button" onClick={() => setRevision(value => value + 1)}>Reintentar</button></div>}
         {tab === 'inicio' && <div className="player-quick">
-          <button type="button" className="player-card" onClick={() => dialog.current?.showModal()}>
-            <QrCode aria-hidden="true" /><span><strong>QR de llegada</strong><small>Mesa Técnica</small></span><ChevronRight aria-hidden="true" />
+          <button type="button" className="player-card" onClick={()=>{setHistory(false);selectTab('torneos')}}>
+            <Trophy aria-hidden /><span><strong>Torneos</strong><small>Inscripción y saldo</small></span><ChevronRight aria-hidden />
           </button>
           <button type="button" className="player-card" onClick={() => selectTab('avisos')}>
             <Bell aria-hidden="true" /><span><strong>Avisos</strong>
@@ -280,7 +436,7 @@ export default function PlayerHub({ db, profile, onTournament }: {
         </div>
         {action && <p className="player-status" role="status">{action}</p>}
         {!data && !error && <p className="player-status" role="status">Cargando tu cuenta…</p>}
-        {data && tab === 'inicio' && (next ? <GameCard game={next} open={open} /> : <p className="player-card">Todavía no tienes próximos juegos publicados.</p>)}
+        {data && tab === 'inicio' && (next ? <GameCard game={next} open={open} /> : <p className="player-card">Cuando se publique tu próximo partido, aquí verás el rival, la hora y la cancha.</p>)}
         {tab==='inicio' && unread.length>0 && <section className="player-card space-y-3" aria-label="Avisos pendientes">
           <h3 className="text-lime">Avisos sin leer · {unread.length}</h3>
           {unread.slice(0,3).map(n=><div key={n.key} className="border-t border-white/15 pt-2">
@@ -290,8 +446,50 @@ export default function PlayerHub({ db, profile, onTournament }: {
           </div>)}
           <button type="button" className="player-button" onClick={()=>selectTab('avisos')}>Ver avisos</button>
         </section>}
-        {data && tab === 'juegos' && (data.games.length ? <div className="player-games">{data.games.map(game => <GameCard key={game.id} game={game} open={open} />)}</div>
-          : <p className="player-card">Cuando se publique el calendario de tus inscripciones, tus juegos aparecerán aquí.</p>)}
+        {(tab==='inicio'||tab==='torneos') && accountError && <div className="player-card player-inline">
+          <p role="alert">{accountError}</p><button className="player-button" onClick={()=>setRevision(n=>n+1)}>Reintentar</button></div>}
+        {tab==='inicio' && activeEntries.length>0 && <section className="rc-list">
+          <div className="player-inline"><h2>Mis inscripciones</h2>
+            <button type="button" className="player-button" onClick={()=>{setHistory(false);selectTab('torneos')}}>Ver todas <ChevronRight size={16}/></button></div>
+          <EntryCard entry={activeEntries[0]} open={open}/>
+        </section>}
+        {tab==='torneos' && <>
+          <div className="rc-segment" role="group" aria-label="Filtrar torneos">
+            <button type="button" aria-pressed={!history} onClick={()=>setHistory(false)}>Activos</button>
+            <button type="button" aria-pressed={history} onClick={()=>setHistory(true)}>Historial</button>
+          </div>
+          {athlete && <div className="player-card rc-rating">
+            <Trophy size={24} aria-hidden/><div><h3>Rating Rayocero</h3>
+            <p className="player-status">Puntaje interno. La posición federativa se consulta por separado.</p></div>
+            <strong>{Number(athlete.rating).toLocaleString('es-VE')}</strong>
+          </div>}
+          {!athlete && !accountError && <p role="status">Consultando inscripciones…</p>}
+          {athlete && (entries.length ? <div className="player-games">
+            {entries.map(entry=><EntryCard key={entry.id} entry={entry} open={open}/>)}</div>
+            : <p className="player-card">{history?'Aquí aparecerán tus inscripciones anteriores.':'Aún no tienes inscripciones activas.'}</p>)}
+          <button type="button" className="player-button" onClick={()=>setRevision(n=>n+1)}>Actualizar saldos</button>
+        </>}
+        {data && tab==='juegos' && <>
+          <div className="rc-segment" role="group" aria-label="Filtrar juegos">
+            {([['all','Todos'],['upcoming','Próximos'],['finished','Finalizados']] as const).map(([key,label])=>
+              <button type="button" key={key} aria-pressed={gamesView===key} onClick={()=>setGamesView(key)}>{label}</button>)}
+          </div>
+          {games.length ? <div className="player-games">{games.map(game=><GameCard key={game.id} game={game} open={open}/>)}</div>
+            : <p className="player-card">No hay partidos publicados en esta vista.</p>}
+        </>}
+        {tab==='perfil' && <section className="player-card rc-list">
+          <h3>Foto de perfil</h3>
+          <p className="player-status">Solo tú ves esta foto. Usa una imagen centrada en formato JPG, PNG o WebP de hasta 8 MB.</p>
+          <input ref={file} type="file" hidden accept="image/jpeg,image/png,image/webp" onChange={event=>{
+            const image=event.currentTarget.files?.[0];event.currentTarget.value='';if(image) void changePhoto(image);
+          }}/>
+          <div className="player-inline">
+            <button type="button" className="player-button player-primary" disabled={photoBusy} onClick={()=>file.current?.click()}>
+              <Camera size={17}/>{photoBusy?'Procesando…':photo?'Cambiar foto':'Subir foto'}</button>
+            {photo && <button type="button" className="player-button" disabled={photoBusy} onClick={()=>void changePhoto()}>Quitar foto</button>}
+          </div>
+          <p className="player-status" role="status">{photoMessage}</p>
+        </section>}
         {data && tab === 'avisos' && (data.notices.length ? <ul className="player-notices">{data.notices.map(n => <li key={n.key} className="player-card player-notice">
           <div><h3>{n.status === 'PROGRAMADO' ? 'Horario del partido' : statuses[n.status] ?? n.status} · #{n.number}</h3>
             <p>{n.tournament} · {n.category}</p><small>{gameTime(n)}{n.court && ` · ${n.court}`}</small></div>
@@ -299,7 +497,7 @@ export default function PlayerHub({ db, profile, onTournament }: {
             aria-label={`Marcar aviso del partido ${n.number} como leído`} onClick={() => void markRead([n.key])}><Bell size={19} aria-hidden="true" /></button>}
         </li>)}</ul> : <p className="player-card">Aquí verás horarios publicados, cambios de cancha y novedades de tus partidos.</p>)}
         {tab === 'perfil' && <IdentityPanel db={db} first={profile.first_name} last={profile.last_name} linked />}
-        {(tab === 'inicio' || tab === 'perfil') && <PlayerOpenEvents db={db} onTournament={onTournament} />}
+        {(tab === 'inicio' || tab === 'perfil' || (tab==='torneos' && !history)) && <PlayerOpenEvents db={db} onTournament={onTournament} />}
         {preferences && tab === 'perfil' && <form className="player-card player-form" onSubmit={save}>
           <fieldset disabled={busy}>
             <label>Nombre visible (apodo)<input name="display_name" placeholder={`${profile.first_name} ${profile.last_name}`} maxLength={48} defaultValue={preferences.display_name} /></label>

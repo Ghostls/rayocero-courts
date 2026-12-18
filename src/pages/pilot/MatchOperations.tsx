@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { CalendarDays, GripVertical, Lock, Megaphone, Phone, Play, RefreshCw, Swords } from 'lucide-react';
+import { CalendarDays, GripVertical, Lock, Megaphone, Phone, Play, RefreshCw, Swords, ArrowLeftRight, Wallet } from 'lucide-react';
 import { addDays, dateKey, fmtDateLong, fmtTime, zonedToTs } from '../../lib/time';
 import { can } from '../../lib/rbac';
 import type { Role, Sport, TStatus } from '../../types';
@@ -22,6 +22,9 @@ interface WindowRow { day: string; opens: string; closes: string }
 interface CourtBlock { court_id: string; starts_at: string | null; ends_at: string | null }
 interface OperationalMatch extends Match {
   orderEntry?: OrderEntry;
+  finance?: Finance54;
+  draw_kind?: string;
+  round?: number;
   sport: Sport;
   ends_at: string | null;
   duration_min?: number;
@@ -29,6 +32,27 @@ interface OperationalMatch extends Match {
   locked?: boolean;
   actual_start?: string | null;
   actual_end?: string | null;
+}
+type Balance54={state:'SOLVENTE'|'PENDIENTE'|'SIN_CARGO'|'SIN_VINCULO'|'REVISAR';due:number|null};
+type Finance54={id:string;a:Balance54;b:Balance54;enforced:boolean};
+const badFinance=(m:OperationalMatch)=>m.finance?.enforced===true&&
+  (m.finance.a.state!=='SOLVENTE'||m.finance.b.state!=='SOLVENTE');
+const balanceText=(b:Balance54)=>b.state==='SOLVENTE'?'Solvente':b.state==='PENDIENTE'?
+  'Debe '+(Number(b.due??0)/100).toLocaleString('es-VE',{style:'currency',currency:'USD'}):
+  b.state==='SIN_CARGO'?'Cargo por revisar':b.state==='SIN_VINCULO'?'Por vincular':'Revisar inscripción';
+function FinanceBadge({match,compact=false}:{match:OperationalMatch;compact?:boolean}){
+ if(!match.finance)return null;
+ if(compact){
+   const a=match.finance.a.state,b=match.finance.b.state;
+   return <span className={"block truncate text-[10px] font-semibold "+(a==='SOLVENTE'&&b==='SOLVENTE'?'text-emerald-300':'text-red-300')}>
+     {a==='SOLVENTE'&&b==='SOLVENTE'?'Caja · solventes':'Caja · revisar '+[a!=='SOLVENTE'?'L':'',b!=='SOLVENTE'?'V':''].filter(Boolean).join('/')}
+   </span>;
+ }
+ return <div className="flex flex-wrap gap-1 text-[10px] leading-tight">{(['a','b'] as const).map(side=>{
+  const b=match.finance![side];
+  return <span key={side} className={'rounded border px-1.5 py-1 '+(b.state==='SOLVENTE'?'border-emerald-500/30 text-emerald-300':'border-red-400/40 bg-red-500/10 text-red-300')}>
+   {side==='a'?'L':'V'} · {balanceText(b)}</span>;
+ })}</div>;
 }
 interface OrderEntry {
   source_at: string; source_court: number; move_version: number; starts_at: string; court_no: number; category_label: string; phase_label: string;
@@ -88,7 +112,7 @@ function schemaMissing(error: { code?: string; message: string }) {
 
 async function loadOperations(db: SupabaseClient, id: string, roles: Role[], calendar: boolean, signal: AbortSignal): Promise<OperationsData> {
   const staff = roles.some(role => can(role, 'result.record'));
-  const fields = staff ? `${MATCH_FIELDS},duration_min,version,locked,actual_start,actual_end` : MATCH_FIELDS;
+  const fields = staff ? `${MATCH_FIELDS},duration_min,version,locked,actual_start,actual_end,draw_kind,round` : MATCH_FIELDS;
   const query = (offset: number) => db.from('matches').select(fields).eq('tournament_id', id)
     .neq('status', 'BYE').neq('mstatus', 'CANCELADO').order('number').order('id')
     .range(offset, offset + PAGE_SIZE - 1).abortSignal(signal).returns<OperationalMatch[]>();
@@ -132,6 +156,16 @@ async function loadOperations(db: SupabaseClient, id: string, roles: Role[], cal
         return [{ ...match, home_label: details.home_label, away_label: details.away_label,
           home_unlinked: details.home_unlinked, away_unlinked: details.away_unlinked, winner_side: details.winner_side }];
       });
+    }
+  }
+  if(staff&&matches.length&&!signal.aborted){
+    const jobs=[];
+    for(let i=0;i<matches.length;i+=100) jobs.push(db.rpc('rc054_finance',{p_tournament:id,p_ids:matches.slice(i,i+100).map(m=>m.id)}).abortSignal(signal));
+    const response=await Promise.all(jobs);
+    if(response.some(r=>r.error))warnings.push('Solvencia de Caja no disponible. Actualiza para verificarla.');
+    else {
+      const finance=new Map(response.flatMap(r=>(r.data??[]) as Finance54[]).map(f=>[f.id,f]));
+      matches=matches.map(m=>({...m,finance:finance.get(m.id)}));
     }
   }
   if (blocks?.error) {
@@ -400,7 +434,7 @@ function Calendar({ db, arrivalRevision, data, tournament, titles, roles, editab
             endDrag();
           }}>{date.slice(8)}/{date.slice(5, 7)}</button>)}
       </div>
-      {canEdit && <p className="text-sm text-white/65">Haz clic en un partido para ver su ficha. Arrástralo a otra franja, cancha o día para moverlo.</p>}
+      {canEdit && <p className="text-sm text-white/65">Abre la ficha para editar el enfrentamiento o mover el partido. También puedes arrastrarlo a otra franja.</p>}
       {!!arrivals?.byMatch.size && <p className="text-sm text-white/65">L = local · V = visitante · 2/2 = pareja completa</p>}
       {arrivals?.error && <p role="status" className="text-sm text-warn">{arrivals.error}</p>}
       {!openDay && <p className="text-sm text-warn">Esta fecha queda fuera de las jornadas habilitadas para cambios.</p>}
@@ -482,11 +516,13 @@ function Calendar({ db, arrivalRevision, data, tournament, titles, roles, editab
             disabled={disabled || savingScore} onSaving={setSavingScore} onSaved={refreshResult} />}
         {canEdit && movable(detail, roles) && <button className="btn-lime" disabled={disabled || savingScore}
           onClick={() => { setDetailId(''); selectMatch(detail); }}>Mover horario</button>}</div>}
-      {detail && !detail.orderEntry && <MatchDetails key={detail.id} db={db} match={detail} tournament={tournament} arrival={arrivals?.byMatch.get(detail.id)}
+      {detail && !detail.orderEntry && <MatchDetails key={detail.id+'/'+detail.version} db={db} match={detail} tournament={tournament} arrival={arrivals?.byMatch.get(detail.id)}
         category={titles.get(detail.category_id)} court={data.courts.find(court => court.id === detail.court_id)?.name}
         canSeeContacts={roles.some(role => CONTACT_ROLES.has(role))}
         scoreRoles={roles} canScore={roles.some(role => can(role, 'result.record', detail.sport))}
         onSavingScore={setSavingScore} onScoreSaved={refreshResult}
+        canExchange={editable && movable(detail,roles) && detail.finance?.enforced===true
+          && (detail.draw_kind==='RR'||(detail.draw_kind==='MAIN'&&detail.round===1))}
         onMove={!savingScore && canEdit && movable(detail, roles) && openDays.length > 0 ? () => {
           setDetailId('');
           selectMatch(detail);
@@ -537,6 +573,7 @@ function ScheduleMatch({ match, arrival, title, time, editable, disabled, select
     </span>}
     {match.home_label && <span className="block truncate text-xs font-medium text-paper">{match.home_label}</span>}
     {match.away_label && <span className="block truncate text-xs font-medium text-paper">{match.away_label}</span>}
+    <FinanceBadge match={match} compact/>
     <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[10px] text-white/65">
       {time ? `${time} · ${durationOf(match)} min` : 'Sin horario completo'}
       {(match.home_unlinked || match.away_unlinked) && <span className="text-warn">Parejas por vincular</span>}
@@ -544,7 +581,7 @@ function ScheduleMatch({ match, arrival, title, time, editable, disabled, select
 
   </>;
   const className = `block size-full min-w-0 overflow-hidden rounded-lg border border-white/15 border-l-2 bg-ink p-1.5 text-left leading-tight ${isClosedMatch(match)
-    ? 'border-l-emerald-400' : ACTIVE_STATES.includes(match.mstatus) ? 'border-l-sky-400' : 'border-lime/30 border-l-lime'}`;
+    ? 'border-l-emerald-400' : badFinance(match) ? 'border-red-400/65 border-l-red-400 bg-red-950/30' : ACTIVE_STATES.includes(match.mstatus) ? 'border-l-sky-400' : 'border-lime/30 border-l-lime'}`;
   return <button type="button" aria-label={`Ver ficha del partido #${match.number}`}
     draggable={editable && !disabled} onDragStart={editable ? beginDrag : undefined} onDragEnd={endDrag} onClick={select}
     className={`${className} hover:border-lime ${editable && !disabled ? 'cursor-grab active:cursor-grabbing' : ''}`}>{content}</button>;
@@ -607,12 +644,14 @@ function OfficialScoreEditor({ db, entry, disabled, onSaving, onSaved }: {
   </form>;
 }
 
-function MatchDetails({ db, match, tournament, arrival, category, court, canSeeContacts, scoreRoles, canScore, onSavingScore, onScoreSaved, onMove, disabled }: {
+function MatchDetails({ db, match, tournament, arrival, category, court, canSeeContacts, scoreRoles, canScore, onSavingScore, onScoreSaved, onMove, disabled, canExchange }: {
   db: SupabaseClient; match: OperationalMatch; tournament: EventInfo; arrival?: MatchArrival; category?: string; court?: string;
   canSeeContacts: boolean; scoreRoles: readonly Role[]; canScore: boolean;
-  onSavingScore: (saving:boolean) => void; onScoreSaved: () => void; onMove?: () => void; disabled: boolean;
+  onSavingScore: (saving:boolean) => void; onScoreSaved: () => void; onMove?: () => void; disabled: boolean; canExchange?:boolean;
 }) {
   const [showScore, setShowScore] = useState(false);
+  const [exchange,setExchange]=useState(false);
+  const debt=badFinance(match)&&!isClosedMatch(match)&&!['EN_CURSO','EN_CANCHA'].includes(match.mstatus);
   const [scoreSaved, setScoreSaved] = useState(false);
   const [contactData, setContactData] = useState<MatchContact[]>();
   const [error, setError] = useState('');
@@ -680,24 +719,90 @@ function MatchDetails({ db, match, tournament, arrival, category, court, canSeeC
         </section>;
       })}
     </div>
+    {match.finance&&<section className="space-y-2 rounded-xl border border-white/15 p-3">
+      <h4 className="flex items-center gap-2 font-semibold"><Wallet size={17}/>Solvencia en Caja</h4>
+      {(['a','b'] as const).map(s=><p key={s} className={match.finance![s].state==='SOLVENTE'?'text-emerald-300':'text-red-300'}>{s==='a'?'Local':'Visitante'} · {balanceText(match.finance![s])}</p>)}
+      <p className="text-xs text-white/65">Llegada, carnet federativo y pago son verificaciones independientes.</p>
+      {debt&&<p role="status" className="text-warn">El servidor exige solventar la inscripción antes de jugar o cargar el primer resultado.</p>}
+    </section>}
+    {exchange&&<Exchange54 db={db} tournament={tournament.id} match={match} onBusy={onSavingScore}
+      disabled={disabled} onCancel={()=>setExchange(false)} onSaved={()=>{setExchange(false);onScoreSaved();}}/>}
     {match.sets.length > 0 && <p className="rounded-xl border border-white/10 px-3 py-2 text-sm">
       <span className="text-white/65">Resultado · </span>
       <strong className="font-mono text-lime">{match.sets.map(set => `${set.a}–${set.b}`).join(' / ')}</strong>
     </p>}
     {scoreSaved && <p role="status" className="text-sm text-lime">Resultado guardado.</p>}
-    {showScore && canScore && <CalendarScoreEditor db={db} tournamentId={tournament.id} matchId={match.id}
+    {showScore && canScore && !exchange && <CalendarScoreEditor db={db} tournamentId={tournament.id} matchId={match.id}
       categoryId={match.category_id} roles={scoreRoles} disabled={disabled} onSaving={onSavingScore}
       onSaved={() => { setShowScore(false); setScoreSaved(true); onScoreSaved(); }} />}
     <div className="flex flex-wrap gap-2">
-      {canScore && !showScore && <button type="button" className="btn-lime btn-sm" disabled={disabled}
+      {canScore && !showScore && !exchange && <button type="button" className="btn-lime btn-sm" disabled={disabled||debt}
         onClick={() => { setScoreSaved(false); setShowScore(true); }}>
         <Swords size={15} aria-hidden="true" /> {match.status === 'DONE' ? 'Revisar marcador' : 'Cargar marcador'}
       </button>}
-      {onMove && <button type="button" className="btn-ghost btn-sm" onClick={onMove} disabled={disabled}>
+      {canExchange&&!exchange&&!showScore&&<button type="button" className="btn-ghost btn-sm" disabled={disabled}
+        onClick={()=>setExchange(true)}><ArrowLeftRight size={15}/>Editar enfrentamiento</button>}
+      {onMove && !exchange && <button type="button" className="btn-ghost btn-sm" onClick={onMove} disabled={disabled}>
         <CalendarDays size={15} aria-hidden="true" /> Mover partido
       </button>}
     </div>
   </div>;
+}
+
+type Options54={stamp:string;mode:'MAIN'|'RR';home:string;away:string;pairs:{id:string;name:string;points:number|null;group:string|null}[]};
+function Exchange54({db,tournament,match,disabled,onBusy,onCancel,onSaved}:{
+ db:SupabaseClient;tournament:string;match:OperationalMatch;disabled:boolean;onBusy:(b:boolean)=>void;onCancel:()=>void;onSaved:()=>void;
+}){
+ const [options,setOptions]=useState<Options54>();
+ const [from,setFrom]=useState(''),[to,setTo]=useState(''),[reason,setReason]=useState('');
+ const [error,setError]=useState(''),[loading,setLoading]=useState(true),[saving,setSaving]=useState(false);
+ const [confirmed,setConfirmed]=useState(false);
+ const inFlight=useRef(false);
+ useEffect(()=>{
+   const ctrl=new AbortController();
+   void (async()=>{try{
+     const {data,error}=await db.rpc('rc054_encounters',{p_tournament:tournament,p_match:match.id}).abortSignal(ctrl.signal);
+     if(error)throw new Error(error.message);
+     if(!data?.stamp||!Array.isArray(data.pairs))throw new Error('No se pudo leer el cuadro.');
+     if(!ctrl.signal.aborted){setOptions(data);setFrom(data.home);}
+   }catch(e){if(!ctrl.signal.aborted)setError(errorText(e));}
+   finally{if(!ctrl.signal.aborted)setLoading(false);}})();
+   return ()=>ctrl.abort();
+ },[db,tournament,match.id]);
+ const source=options?.pairs.find(p=>p.id===from),target=options?.pairs.find(p=>p.id===to);
+ const valid=!!options&&!!target&&from!==to&&reason.trim().length>=8&&confirmed&&
+   (source?.points==null||source.points===target.points);
+ async function save(e:FormEvent){
+   e.preventDefault();
+   if(inFlight.current||!valid||disabled)return;
+   inFlight.current=true;setSaving(true);onBusy(true);setError('');
+   try{
+     const {data,error}=await db.rpc('rc054_encounters',{p_tournament:tournament,p_match:match.id,
+       p_swap:{stamp:options!.stamp,from,to,reason:reason.trim()}});
+     if(error)throw new Error(error.message);
+     if(!data?.saved)throw new Error('No se confirmó el cambio. Actualiza y revisa.');
+     onSaved();
+   }catch(e){setError(errorText(e));}
+   finally{onBusy(false);setSaving(false);inFlight.current=false;}
+ }
+ return <form onSubmit={save} className="space-y-4 rounded-2xl border border-lime/30 bg-lime/5 p-3 sm:p-4">
+  <h3 className="font-bold">Intercambiar posiciones del cuadro</h3>
+  <p className="text-sm text-white/75">Las parejas conservan sus integrantes, pagos e inscripción. Se actualizan todos los cruces y posibles clasificados afectados. Los horarios se mantienen y se comprueba su compatibilidad.</p>
+  {loading&&<p role="status">Comprobando cuadro…</p>}
+  {options&&<fieldset disabled={saving||disabled} className="space-y-3">
+   <Field label="Pareja de este partido"><select value={from} className="input" onChange={e=>{setFrom(e.target.value);setTo('');setConfirmed(false);}}>
+     {[options.home,options.away].map(id=><option key={id} value={id}>{options.pairs.find(p=>p.id===id)?.name}</option>)}</select></Field>
+   <Field label="Intercambiar con"><select className="input" required value={to} onChange={e=>{setTo(e.target.value);setConfirmed(false);}}>
+    <option value="">Elegir otra pareja del cuadro</option>
+    {options.pairs.filter(p=>p.id!==from).map(p=><option key={p.id} value={p.id} disabled={source?.points!=null&&source.points!==p.points}>{p.name}{p.group?' · Grupo '+p.group:''}{p.points!=null?' · '+p.points+' pts':''}</option>)}</select></Field>
+   {target&&<p className="text-sm break-words"><strong>{source?.name}</strong> ↔ <strong>{target.name}</strong></p>}
+   <Field label="Motivo arbitral"><textarea className="input" rows={3} required minLength={8} maxLength={500} value={reason} onChange={e=>{setReason(e.target.value);setConfirmed(false);}}/></Field>
+   <label className="flex gap-2 items-start text-sm"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)} className="mt-1 accent-lime"/>Confirmo el cambio en todo el cuadro y revisaré la agenda publicada con los afectados.</label>
+  </fieldset>}
+  {error&&<p role="alert" className="text-sm text-warn">{error}</p>}
+  <div className="flex flex-wrap gap-2"><button type="button" className="btn-ghost" disabled={saving} onClick={onCancel}>Cancelar</button>
+  <button type="submit" className="btn-lime" disabled={!valid||saving||disabled}>{saving?'Guardando…':'Guardar intercambio'}</button></div>
+ </form>;
 }
 
 function ArrivalMarker({ side, count, compact = false }: { side: string; count: number | null; compact?: boolean }) {
@@ -868,14 +973,16 @@ function Matches({ data, tournament, titles, roles, editable, disabled, transiti
           if (reviewer && match.status === 'DONE' && match.mstatus === 'FINALIZADO' && match.sets.length) actions.push('VALIDADO');
         }
         return <Card key={match.id} className="min-w-0 space-y-3 !p-3">
+          <FinanceBadge match={match}/>
           <MatchCard match={match} courts={courtNames} timeZone={tournament.tz} category={titles.get(match.category_id)} />
           {(actions.length > 0 || scorer) && <div className="flex flex-wrap gap-2">
-            {actions.map(action => <button key={action} type="button" disabled={disabled}
+            {actions.map(action => <button key={action} type="button" disabled={disabled||((action==='EN_CANCHA'||action==='EN_CURSO')&&badFinance(match))}
               className={`btn-sm ${action === 'EN_CURSO' ? 'btn-lime' : 'btn-ghost'}`} onClick={() => void transition(match, action)}>
               {action === 'LLAMADO' && <Megaphone size={14} aria-hidden="true" />}
               {action === 'EN_CURSO' && <Play size={14} aria-hidden="true" />}
               {ACTION_TEXT[action]}
             </button>)}
+            {badFinance(match)&&!isClosedMatch(match)&&<p className="basis-full text-xs text-warn">Revisa Caja antes del inicio.</p>}
             {scorer && <button type="button" className="btn-ghost btn-sm" disabled={disabled} onClick={() => onResults(match.category_id)}>
               <CalendarDays size={14} aria-hidden="true" /> Ver resultados
             </button>}
