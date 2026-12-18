@@ -1,0 +1,140 @@
+/* Portada pública. El encabezado y las acciones de sesión siguen en PilotApp. */
+.rc-welcome-shell.rc-public-shell > header {
+  height: 4rem;
+  background: #060b0af7;
+  border-color: #eefbe31a;
+}
+.rc-welcome-shell.rc-public-shell > header > div {
+  height: 100%; min-height: 0; padding: 0 clamp(.8rem,3.3vw,4rem); max-width: none;
+}
+.rc-welcome-shell > header > div > button:first-child {
+  width: 2.8rem; height: 2.8rem;
+  display:grid; place-items:center;
+}
+.rc-welcome-shell > header > div > button:first-child::before {
+  content:"";width:1.95rem;height:1.95rem;
+  background: url('../../assets/rc056l/wordmark.png') left center / auto 1.95rem no-repeat;
+
+}
+.rc-welcome-shell > header > div > button:first-child > span { display:none }
+.rc-welcome-shell > header > div > button:focus-visible { background-color:#4d612f }
+.rcL.rc53 {background:#080d0c;--acid:#d2fa42}
+.rcL-nav {
+  position:fixed; top:0; right:clamp(.8rem,3.3vw,4rem); z-index:36;
+  height:4rem; display:flex; align-items:center; gap:clamp(.74rem,3vw,3rem);
+}
+.rcL-nav button {
+  min-height:44px; display:flex; align-items:center; gap:.45rem;
+  font:600 clamp(.76rem,1.06vw,.96rem)/1.2 system-ui;letter-spacing:-.022em;
+}
+.rcL-nav button:first-child {display:none}
+.rcL-nav button:hover {color:var(--acid)}
+.rcL-nav .rcL-profile {padding:.5rem .78rem; border:1px solid #ecffd842; border-radius:99rem;background:linear-gradient(160deg,#ffffff18,transparent)}
+.rcL-scene { --bar:4rem; --fold:max(30rem,calc(100vh - var(--bar))); --fold:max(30rem,calc(100svh - var(--bar))); position:relative; background:#060a09 }
+.rcL-pin {position:relative;isolation:isolate}
+.rcL-gate {position:relative;height:var(--fold);overflow:hidden;isolation:isolate;z-index:2}
+.rcL-moving::after {content:'';display:block;height:76vh;height:76svh}
+.rcL-moving .rcL-pin {position:sticky;top:var(--bar)}
+.rcL-moving .rcL-gate {position:absolute; inset:0 0 auto;pointer-events:none}
+.rcL-foot :is(a,button) {pointer-events:auto}
+.rcL-gate[inert] .rcL-foot :is(a,button),.rcL-foot[inert] :is(a,button) {pointer-events:none}
+.rcL-part,.rcL-part img {position:absolute;inset:0;width:100%;height:100%;pointer-events:none;display:block}
+.rcL-part {transform-origin:50% 62%;backface-visibility:hidden}
+.rcL-high {clip-path:inset(0 0 37.9% 0)}
+.rcL-low {clip-path:inset(61.95% 0 0)}
+.rcL-brand {position:absolute; width:min(87%,106svh);left:0;right:0;top:16%;margin:auto}
+.rcL-brand img {width:100%;display:block;filter:drop-shadow(0 .45rem 1.9rem #06120980)}
+.rcL-orbit {position:absolute;width:clamp(4.9rem,min(21vw,14svh),9.25rem);left:50%;top:62%;transform:translate(-50%,-50%);pointer-events:none}
+.rcL-ball {display:block;width:100%;aspect-ratio:1}
+.rcL-foot {position:absolute;bottom:0;left:0;right:0;display:grid;justify-items:center;gap:clamp(.7rem,2.3svh,1.6rem);padding:0 clamp(.8rem,3.3vw,4rem) env(safe-area-inset-bottom,0px)}
+.rcL-enter {display:inline-flex;align-items:center;gap:.65rem;min-height:44px;color:white;font:650 .89rem/1.25 system-ui;letter-spacing:-.025em}
+.rcL-enter span,.rcL-arrow {display:grid;place-items:center;width:2.4rem;height:2.4rem;border-radius:50%;background:var(--acid);color:#091004}
+.rcL-rail {display:flex;align-items:center;justify-content:space-between;width:100%;border-top:1px solid #d6edcf42;position:relative;isolation:isolate}
+.rcL-rail::before {content:"";position:absolute;inset:0 -5vw -4rem;z-index:-1;background:#050907b3;pointer-events:none}
+.rcL-rail a {display:flex;align-items:center;justify-content:space-between;gap:.25rem;min-height:clamp(3.5rem,9svh,6.2rem);font:600 clamp(.75rem,3.5vw,1.15rem)/1.1 system-ui;letter-spacing:-.025em}
+.rcL-rail svg {display:none;color:var(--acid)}
+.rcL-rail a:hover {color:var(--acid)}
+.rcL-deck {position:relative;display:grid;min-height:var(--fold);grid-template-columns:minmax(0,1fr);grid-auto-rows:minmax(clamp(11.4rem,22.4svh,17rem),auto);outline:none}
+.rcL-lane {display:flex;align-items:flex-end;position:relative;isolation:isolate;overflow:hidden;background:#172622;padding:1.15rem 1.25rem;border-bottom:1px solid #edf5df45;min-width:0}
+.rcL-lane::before,.rcL-film,.rcL-film img {position:absolute;inset:0;width:100%;height:100%}
+.rcL-lane::before {content:''; z-index:-1;background:linear-gradient(90deg,#03070492,transparent 90%),linear-gradient(0deg,#040807f5 0%,#070e0d7d 43%,transparent 90%)}
+.rcL-film {z-index:-2}
+.rcL-film img {object-fit:cover;object-position:var(--subject,50% 32%)}
+.rcL-lane[data-sport="padel"] {--subject:80% 47%}
+.rcL-lane[data-sport="running"] {--subject:51% 41%}
+.rcL-lane[data-sport="beach-tennis"] {--subject:35% 39%}
+.rcL-lane[data-sport="boxeo"] {--subject:53% 37%}
+.rcL-arrow {position:absolute;top:1rem;right:1rem;background:#07100e61;color:white;border:1px solid #fff7;backdrop-filter:blur(10px)}
+.rcL-name {font:400 clamp(2rem,9.2vw,3.3rem)/1.14 Anton,Impact,sans-serif;text-transform:uppercase;letter-spacing:-.024em;color:#fff;transform-origin:left}
+.rcL-description {padding-top:2.65rem}
+.rcL-description p {max-width:34ch; font:500 .86rem/1.38 system-ui;letter-spacing:-.01em;margin-top:.5rem;color:#eef2ed;text-shadow:0 1px 6px #000}
+.rcL-lane {overflow-wrap:normal}
+.rcL-tag {display:flex;align-items:center;gap:.45rem;font:650 .66rem/1.4 ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#e6ff9c;margin-bottom:.5rem;text-shadow:0 1px 7px #000}
+.rcL-tag:before {content:'';width:.42rem;height:.42rem;border-radius:50%;background:var(--acid)}
+.rcL .rcL-lane:focus-visible{outline-offset:-4px}
+.rcL-lane:is(:hover,:focus-visible) .rcL-arrow {color:#101709;background:var(--acid);border-color:var(--acid)}
+.rcL-story,.rcL-coming {display:flex;align-items:center;justify-content:space-between;gap:1.3rem;flex-wrap:wrap;padding-block:.8rem 1.75rem;border-bottom:1px solid #ffffff2e}
+.rcL-story p,.rcL-coming p {font:500 clamp(1rem,1.6vw,1.25rem)/1.54 system-ui;letter-spacing:-.02em;max-width:63ch;color:#dfe5e1}
+.rcL-coming h2 {color:var(--acid);font:400 clamp(2.15rem,5vw,4.4rem)/1.16 Anton,Impact,sans-serif;letter-spacing:-.02em;text-transform:uppercase}
+.rc52-hub .rc52-photo[data-d="boxeo"] {--focus:53% 33%}
+.rcL .rc52-filter button,.rc52-hub .rc52-filter button {border-radius:3rem;min-height:44px}
+.rcL .rc53-block,.rc52-hub .rc53-block {max-width:100%}
+.rcL .rc52-cta button,.rc52-hub .rc52-cta button {min-height:44px}
+.rcL .rc53-strip,.rc52-hub .rc53-strip {scrollbar-width:thin}
+@media (min-width:31rem) {
+  .rcL-nav button:first-child {display:inline-flex}
+  .rcL-rail svg {display:block}
+  .rcL-rail a {gap:.7rem}
+  .rcL-nav .rcL-profile {padding-inline:1.25rem}
+}
+@media (min-width:38rem) {
+  .rcL-deck {grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-rows:minmax(19rem,auto)}
+  .rcL-description {padding-top:3.85rem}
+  .rcL-lane {padding:clamp(1.5rem,3vw,2rem);border-right:1px solid #fff3}
+  .rcL-rail a {flex:1;gap:1rem;position:relative;padding-inline:2vw;font-size:clamp(.94rem,1.65vw,1.5rem)}
+  .rcL-rail svg {width:1.15em;height:1.15em}
+  .rcL-rail a+a:before {content:'';position:absolute;height:1.3em;left:0;border-left:1px solid #ffffff4a}
+  .rcL-enter {font-size:1rem}
+  .rcL-arrow {width:2.8rem;height:2.8rem;right:1.4rem;top:1.4rem}
+  .rcL-name {font-size:clamp(2.7rem,6.5vw,4.4rem)}
+}
+@media(min-width:60rem) {
+  .rcL-deck {grid-template-columns:repeat(4,minmax(0,1fr));grid-auto-rows:minmax(28rem,auto)}
+  .rcL-lane {padding:1.9vw 1.9vw max(2.5rem,6svh)}
+  .rcL-name {font-size:clamp(3.4rem,5.35vw,6.6rem);line-height:1.06}
+  .rcL-description p {font-size:clamp(.93rem,1.11vw,1.2rem);line-height:1.45;min-height:5.8em;margin-top:1.2rem}
+  .rcL-lane::before {background:linear-gradient(0deg,#030807 0%,#030908c9 24%,#06100d25 67%,#0001)}
+  .rcL-moving::after {height:98vh;height:98svh}
+}
+@media(min-aspect-ratio:1/1) {
+  .rcL-brand {width:min(63%,94svh);top:10.5%}
+  .rcL-orbit {width:min(10.5vw,15svh)}
+}
+@media(max-height:35rem) {
+  .rcL-scene {--fold:max(19rem,calc(100svh - var(--bar)))}
+  .rcL-enter span {width:1.75rem;height:1.75rem}
+  .rcL-enter {font-size:.8rem;min-height:44px}
+  .rcL-deck {grid-auto-rows:minmax(16.75rem,auto)}
+  .rcL-description {padding-top:3.1rem}
+  .rcL-name {font-size:clamp(1.85rem,4.3vw,3.1rem)}
+  .rcL-description p {font-size:.86rem;line-height:1.4}
+  .rcL-foot {gap:0}
+  .rcL-rail a {min-height:44px;font-size:.82rem}
+  .rcL-brand {top:8%;width:min(76%,89svh)}
+  .rcL-orbit {width:3.7rem}
+}
+@media(prefers-reduced-motion:no-preference) {
+  .rcL-brand img {animation:rcL-arrive .82s cubic-bezier(.16,1,.3,1) both}
+  .rcL-orbit {animation:rcL-float 3.8s ease-in-out infinite alternate}
+  .rcL-film img,.rcL-arrow,.rcL-rail svg,.rcL-enter svg {transition:transform .66s cubic-bezier(.16,1,.3,1)}
+  .rcL-rail a:hover svg {transform:translate(3px,-3px)}
+  .rcL-enter:hover svg {transform:translateY(3px)}
+  .rcL-lane:is(:hover,:focus-visible) .rcL-film img {transform:scale(1.065)}
+  .rcL-lane:is(:hover,:focus-visible) .rcL-arrow {transform:rotate(12deg)}
+}
+@keyframes rcL-arrive {from{opacity:.35;transform:translateY(12%) scale(.96)}to{opacity:1;transform:none}}
+@keyframes rcL-float {from{transform:translate(-50%,-50%)}to{transform:translate(-50%,-57%)}}
+@media (forced-colors:active) {
+  .rcL-enter span,.rcL-arrow {border:1px solid ButtonText}
+  .rc-welcome-shell > header > div > button:first-child::before {content:"RC";background:none}
+}

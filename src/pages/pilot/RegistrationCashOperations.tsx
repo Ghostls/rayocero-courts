@@ -54,8 +54,8 @@ const textOf = (error: unknown) => error instanceof Error ? error.message : 'No 
 function cashState(totals?: CashTotals): keyof typeof CASH_LABEL {
   if (!totals) return 'SIN_CARGO';
   if (!totals.charged) return 'SIN_SALDO';
-  // Caja admite un centavo de diferencia al cerrar el saldo.
-  if (totals.paid > 0 && totals.due <= 1) return 'PAGADA';
+  // Solvencia 05.4 exige saldo cero, incluso por diferencias de redondeo.
+  if (totals.paid > 0 && totals.due === 0) return 'PAGADA';
   return totals.paid > 0 ? 'PAGO_PARCIAL' : 'CONFIRMADA_SIN_PAGO';
 }
 
@@ -214,6 +214,8 @@ export function RegistrationCashOperations({
       <Stat label="En varias categorías" value={[...playerCategories.values()].filter(ids => ids.size>1).length} />
       <Stat label="Lista de espera" value={all.filter(pair => pair.status==='LISTA_ESPERA').length} />
     </div>}
+    {cash&&(canPost||canConfirm)&&<Reconciliation55 db={db} tournament={tournament} revision={revision+refresh}
+      timeZone={timeZone} open={setSelected}/>}
     {cash&&accounts.problem&&<p role="alert" className="text-warn">{accounts.problem}</p>}
     {cash&&<div className="space-y-3">
       <details className="rounded-2xl border border-white/15 p-4">
@@ -259,6 +261,76 @@ export function RegistrationCashOperations({
   </div>;
 }
 
+type ReconRow55={id:string;status:Payment['status'];method:Method;currency:'USD'|'VES';rate_micro:number;amount_minor:number;usd_equiv_cents:number;reference:string|null;created_at:string;registration_id:string|null;code:string|null;category:string|null;allocated:number;has_image:boolean;decision:string|null;reviewed_at:string|null;actor:string|null;reason:string|null;issue:string|null};
+type Recon55={charged:number;credited:number;due:number;overcharged:number;confirmed:number;reported:number;pending:number;observed:number;proofs:number;methods:{method:Method;currency:string;n:number;original:number;usd:number}[];total:number;rows:ReconRow55[]};
+const issue55:Record<string,string>={APLICACION_INCONSISTENTE:'Importe o destino inconsistente',APLICACION_NO_CONFIRMADA:'Aplicación sin confirmar',SIN_DESTINO:'Sin pareja vinculada',SUPERA_SALDO:'Importe supera el saldo',RESERVA_EXCEDIDA:'Reportes reservados exceden el saldo',REFERENCIA_O_METODO:'Método o referencia por revisar'};
+function Reconciliation55({db,tournament,revision,timeZone,open}:{db:SupabaseClient;tournament:string;revision:number;timeZone:string;open:(id:string)=>void}){
+ const [data,setData]=useState<Recon55>();const [filter,setFilter]=useState('REPORTADO');const [page,setPage]=useState(0);
+ const [loading,setLoading]=useState(true);const [error,setError]=useState('');
+ useEffect(()=>{
+   const c=new AbortController();setLoading(true);setError('');setData(undefined);
+   void (async()=>{try{
+     const res=await db.rpc('rc055_dashboard',{p_tournament:tournament,p_offset:page*50,p_filter:filter}).abortSignal(c.signal);
+     if(res.error)throw new Error(res.error.message);
+     if(!Array.isArray(res.data?.rows)||!Array.isArray(res.data?.methods))throw new Error('Respuesta de conciliación no válida.');
+     if(!c.signal.aborted)setData(res.data);
+   }catch(e){if(!c.signal.aborted){setError(textOf(e));setData(undefined);}}
+   finally{if(!c.signal.aborted)setLoading(false);}})();
+   return()=>c.abort();
+ },[db,tournament,revision,page,filter]);
+ function csv(){
+   if(!data||loading||error)return;
+   downloadText('conciliacion-'+tournament+'.csv',toCsv([
+    ['Método','Moneda','Movimientos confirmados','Importe original (centésimos)','Equivalente USD histórico (centavos)'],
+    ...data.methods.map(m=>[METHOD_LABEL[m.method]??m.method,m.currency,m.n,m.original,m.usd]),
+    ['Total cargos','USD',null,null,data.charged],['Aplicado a cargos','USD',null,null,data.credited],
+    ['Saldo pendiente','USD',null,null,data.due],['Reportado no acreditado','USD',data.pending,null,data.reported],
+   ]));
+ }
+ const date=new Intl.DateTimeFormat('es-VE',{timeZone,dateStyle:'short',timeStyle:'short'});
+ return <Card className="space-y-4">
+  <div className="flex flex-wrap justify-between items-center gap-2"><div><h3 className="h-display text-xl">Conciliación financiera</h3>
+   <p className="text-sm text-white/65">Control del torneo · acreditaciones reales y reportes pendientes</p></div>
+   <button type="button" className="btn-ghost btn-sm" disabled={!data||loading||!!error} onClick={csv}><Download size={15}/> Exportar resumen</button></div>
+  {loading&&<p role="status" className="text-sm">Consultando Caja…</p>}
+  {error&&<p role="alert" className="text-bad">{error}</p>}
+  {data&&<>
+   <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+    <Stat label="Cargos" value={money(data.charged)}/><Stat label="Acreditado a cargos" value={money(data.credited)} accent/>
+    <Stat label="Saldo por cobrar" value={money(data.due)}/><Stat label="Reportado (no acreditado)" value={money(data.reported)}/>
+   </div>
+   <div className="grid gap-2 sm:grid-cols-3 text-sm">
+    <p>Reportes pendientes · <strong>{data.pending}</strong></p><p>Capturas sin vincular · <strong>{data.proofs}</strong></p>
+    <p className={data.observed||data.overcharged?'text-warn':''}>Movimientos observados · <strong>{data.observed}</strong></p>
+   </div>
+   <details className="rounded-xl border border-white/15 p-3"><summary className="cursor-pointer font-semibold">Totales confirmados por método</summary>
+    <div className="mt-2 divide-y divide-white/10">{data.methods.map(m=><div key={m.method+m.currency} className="flex flex-wrap justify-between gap-2 py-2 text-sm">
+      <span>{METHOD_LABEL[m.method]??m.method} · {m.n}</span><span>{money(m.original,m.currency)} · {money(m.usd)} equivalente</span></div>)}</div>
+    <p className="mt-2 text-sm">Total confirmado histórico · {money(data.confirmed)}</p>
+    {data.overcharged>0&&<p className="text-warn">Exceso aplicado a cargos · {money(data.overcharged)}. Requiere revisión.</p>}
+    <p className="text-xs text-white/65">El equivalente USD utiliza la tasa congelada de cada movimiento. Confirma contra el banco; no hay conexión bancaria automática.</p>
+   </details>
+   <Field label="Movimientos"><select className="input" value={filter} onChange={e=>{setFilter(e.target.value);setPage(0);}}>
+     <option value="REPORTADO">Por conciliar</option><option value="CONFIRMADO">Confirmados</option><option value="RECHAZADO">Devueltos</option><option value="REEMBOLSADO">Reembolsados</option><option value="OBSERVADOS">Observados</option><option value="TODOS">Todos</option>
+   </select></Field>
+   {!loading&&!data.rows.length&&<p className="text-sm text-white/65">No hay movimientos en este filtro.</p>}
+   <div className="divide-y divide-white/10">{data.rows.map(r=><div key={r.id} className="grid gap-2 py-3 sm:grid-cols-[1fr_auto]">
+    <div className="min-w-0 space-y-1"><p className="font-semibold break-words">{r.category??'Sin categoría'} · {r.code??'Sin cuenta'}</p>
+      <p className="text-sm">{METHOD_LABEL[r.method]??r.method} · {money(r.amount_minor,r.currency)} · {r.status}</p>
+      <p className="text-xs text-white/65 break-words">{date.format(new Date(r.created_at))} · {r.reference?'Ref. '+r.reference:'Sin referencia'} · {r.has_image?'Con captura':'Sin captura vinculada'}</p>
+      <p className="text-sm">Equiv. {money(r.usd_equiv_cents)} · Aplicado {money(r.allocated)}</p>
+      {r.issue&&<p className="text-warn">{issue55[r.issue]??r.issue}</p>}
+      {r.decision&&<details><summary className="cursor-pointer text-sm">Decisión · {r.decision}</summary><p className="break-words text-sm">{r.reason}</p><p className="text-xs break-all">{r.reviewed_at&&date.format(new Date(r.reviewed_at))} · Operador {r.actor}</p></details>}
+    </div>
+    {r.registration_id&&<button type="button" className="btn-ghost btn-sm self-start" disabled={loading} onClick={()=>open(r.registration_id!)}>Abrir cuenta</button>}
+   </div>)}</div>
+   <div className="flex flex-wrap items-center gap-2 text-sm"><button type="button" className="btn-ghost btn-sm" disabled={loading||page===0} onClick={()=>setPage(p=>p-1)}>Anterior</button>
+     <span>{data.total?Math.min(page*50+1,data.total):0}–{Math.min((page+1)*50,data.total)} de {data.total}</span>
+     <button type="button" className="btn-ghost btn-sm" disabled={loading||(page+1)*50>=data.total} onClick={()=>setPage(p=>p+1)}>Siguiente</button></div>
+  </>}
+ </Card>
+}
+
 function parseMinor(value: string) {
   const match = /^(\d{1,11})(?:[.,](\d{1,2}))?$/.exec(value.trim());
   return match ? Number(match[1])*100 + Number((match[2] ?? '').padEnd(2,'0')) : 0;
@@ -300,6 +372,8 @@ function PairLedger({ db, tournament, account, pair, title, timeZone, revision, 
   const [loadError,setLoadError] = useState('');
   const [feedback,setFeedback] = useState<{text:string; error:boolean}>();
   const [pendingConfirm,setPendingConfirm] = useState('');
+  const [reviewReason,setReviewReason]=useState('');
+  const [verified,setVerified]=useState(false);
   const partners=members(pair).sort((a,b)=>a.id.localeCompare(b.id));
   const [payer,setPayer]=useState('');
   const [coverage,setCoverage]=useState('');
@@ -375,6 +449,8 @@ function PairLedger({ db, tournament, account, pair, title, timeZone, revision, 
   const disabled = busy || loading || !!loadError;
   const balance = ledger?.charges.reduce((sum,c) => sum+c.balance_usd_cents,0) ?? 0;
   const credited = ledger?.charges.reduce((sum,c) => sum+c.paid_usd_cents,0) ?? 0;
+  const reserved=ledger?.payments.filter(p=>p.targeted&&p.status==='REPORTADO').reduce((sum,p)=>sum+p.usd_equiv_cents,0)??0;
+  const available=Math.max(0,balance-reserved);
   const ledgerState = ledger && !loading && !loadError && ACTIVE.has(pair.status)
     ? cashState(ledger.charges.length ? {
       charged: ledger.charges.reduce((sum,c) => sum+c.amount_usd_cents,0), paid: credited, due: balance,
@@ -387,7 +463,7 @@ function PairLedger({ db, tournament, account, pair, title, timeZone, revision, 
   const cleanRef = requiresReference ? reference.trim() : '';
   const both=coverage==='both';
   const charged=ledger?.charges.reduce((sum,c)=>sum+c.amount_usd_cents,0)??0;
-  const share=(i:number)=>Math.min(balance,i===0?Math.ceil(charged/2):Math.floor(charged/2));
+  const share=(i:number)=>Math.min(available,i===0?Math.ceil(charged/2):Math.floor(charged/2));
   function suggest(usd:number,m:CashMethod){
     const n=METHOD_CURRENCY[m]==='USD'?usd:rate?Math.round(usd*rate/1_000_000):0;
     return n>0?(n/100).toFixed(2):'';
@@ -395,11 +471,11 @@ function PairLedger({ db, tournament, account, pair, title, timeZone, revision, 
   function selectCoverage(value:string){
     setCoverage(value);
     setPayer(value==='both'?source?.payer??'':value);
-    if(!source)setAmount(value?suggest(value==='both'?balance:share(partners.findIndex(p=>p.id===value)),method):'');
+    if(!source)setAmount(value?suggest(value==='both'?available:share(partners.findIndex(p=>p.id===value)),method):'');
   }
   const validPayment = ready04 && !reading && !captureError && !detailError && !!coverage && partners.some(p=>p.id===payer)
     && (both?partners.length===2:coverage===payer) && (!source||source.payer===payer) && Number.isSafeInteger(minor) && minor > 0 && minor <= 1_000_000_000_000
-    && approx > 0 && approx <= balance && !!payer && (!requiresReference || !!cleanRef);
+    && approx > 0 && approx <= available && !!payer && (!requiresReference || !!cleanRef);
   const date = new Intl.DateTimeFormat('es-VE',{timeZone,dateStyle:'short',timeStyle:'short'});
 
   async function act(rpc: string, params: Record<string,unknown>, success: string) {
@@ -470,6 +546,11 @@ function PairLedger({ db, tournament, account, pair, title, timeZone, revision, 
       {ledger && <>
         {ledger.charges.length ? <div className="space-y-2">
           <p className="font-semibold">Saldo {money(balance)}</p>
+          {reserved>0&&<div className="rounded-xl border border-amber-400/30 p-3 text-sm">
+            <p className="text-warn">Reportado, sin acreditar · {money(reserved)}</p>
+            <p>Disponible para nuevos reportes · <strong>{money(available)}</strong></p>
+            <p className="text-white/65">Los reportes reservan saldo pero no cuentan como pago. Concilia los pendientes antes de registrar otro cobro.</p>
+          </div>}
           <ul className="divide-y divide-white/10">{ledger.charges.map(charge => <li key={charge.id} className="flex flex-wrap justify-between gap-2 py-2 text-sm">
             <span>{charge.concept}</span><span className="text-white/65">Cargo {money(charge.amount_usd_cents)} · Acreditado {money(charge.paid_usd_cents)}</span>
           </li>)}</ul>
@@ -500,7 +581,7 @@ function PairLedger({ db, tournament, account, pair, title, timeZone, revision, 
               <legend className="mb-2 text-sm font-semibold">Pagador · ¿a quién cubre este pago?</legend>
               <div className="grid min-w-0 gap-2 md:grid-cols-3">
                 {[...partners.map((p,i)=>({value:p.id,label:'Pago partner '+(i+1),name:personName(p),amount:share(i)})),
-                  ...(partners.length===2?[{value:'both',label:'Pago de ambos',name:'Saldo de la pareja',amount:balance}]:[])].map(item=>
+                  ...(partners.length===2?[{value:'both',label:'Pago de ambos',name:'Disponible sin reservar',amount:available}]:[])].map(item=>
                   <label key={item.value} className={'grid min-w-0 cursor-pointer gap-1 rounded-2xl border p-3 focus-within:ring-2 focus-within:ring-lime '+(coverage===item.value?'border-lime bg-lime/10':'border-white/20 bg-white/5')+(source&&item.value!==source.payer&&item.value!=='both'?' opacity-40':'')}>
                     <span className="flex items-center gap-2 text-sm font-semibold">
                       <input type="radio" name="coverage" required value={item.value} checked={coverage===item.value} disabled={!!source&&item.value!==source.payer&&item.value!=='both'} className="accent-lime" onChange={()=>selectCoverage(item.value)}/>
@@ -543,7 +624,7 @@ function PairLedger({ db, tournament, account, pair, title, timeZone, revision, 
           </fieldset>
           {method==='OTRO'&&<p className="text-sm text-warn">Binance se reporta como Otro USD con referencia. Si Caja no admite el método, conserva el comprobante para revisión.</p>}
           {currency==='VES' && <p className="text-sm text-white/65">{rate ? `Tasa ${(rate/1_000_000).toLocaleString('es-VE')} Bs./USD · Equivalente estimado ${money(approx)}` : 'Falta configurar una tasa vigente de bolívares.'}</p>}
-          {approx>balance && <p className="text-sm text-warn">El importe supera el saldo de la pareja.</p>}
+          {approx>available && <p className="text-sm text-warn">El importe supera el saldo disponible después de los reportes pendientes.</p>}
           {isCash && <p className="text-sm text-white/75">El efectivo se acredita de inmediato al saldo de la pareja.</p>}
           <button type="submit" className="btn-lime btn-sm min-h-11 w-full sm:w-auto" disabled={disabled || !validPayment}>
             {isCash ? 'Registrar efectivo' : 'Reportar pago'}
@@ -567,14 +648,25 @@ function PairLedger({ db, tournament, account, pair, title, timeZone, revision, 
             </div>
             {detail&&<p className="text-sm text-white/80">{detail.coverage==='both'?'Pago de ambos':index>=0?'Pago partner '+(index+1):'Pago individual'} · {index>=0?personName(partners[index]):'Pagador histórico'}</p>}
             {detail?.hasImage&&<Capture04 db={db} registration={pairId} tournament={tournament} payment={payment.id}/>}
-            {canConfirm && payment.targeted && payment.status==='REPORTADO' && (
+            {canConfirm && payment.targeted && payment.status==='REPORTADO' && REFERENCE.has(payment.method) && (
               pendingConfirm===payment.id ? <div className="flex flex-wrap items-center gap-2">
                 <span className="text-sm text-white/65">Acreditar {money(payment.usd_equiv_cents)} a esta pareja</span>
-                <button type="button" className="btn-lime btn-sm" disabled={disabled} onClick={() => void act(
-                  'courts_confirm_pair_payment',{p_payment:payment.id},'Pago confirmado y acreditado.',
-                ).then(saved => {if(saved)setPendingConfirm('');})}>Confirmar y acreditar</button>
-                <button type="button" className="btn-ghost btn-sm" disabled={busy} onClick={() => setPendingConfirm('')}>Volver</button>
-              </div> : <button type="button" className="btn-ghost btn-sm" disabled={disabled} onClick={() => setPendingConfirm(payment.id)}>Revisar para confirmar</button>
+                <div className="basis-full space-y-3 rounded-xl border border-white/15 p-3">
+                  <p className="text-sm">{detail?.hasImage?'Abre la captura y compárala con el movimiento bancario.':'Sin captura vinculada. Verifica directamente el movimiento en la cuenta receptora.'} Una captura por sí sola no demuestra el abono.</p>
+                  <Field label="Motivo / constancia de revisión"><textarea className="input" rows={3} minLength={8} maxLength={500}
+                    value={reviewReason} disabled={disabled} onChange={e=>{setReviewReason(e.target.value);setVerified(false);}}
+                    placeholder="Movimiento localizado, fecha o motivo de devolución (sin datos sensibles)"/></Field>
+                  <label className="flex gap-2 items-start text-sm"><input type="checkbox" className="mt-1 accent-lime" disabled={disabled}
+                    checked={verified} onChange={e=>setVerified(e.target.checked)}/>Verifiqué el abono real, moneda, importe y referencia en la cuenta receptora.</label>
+                  <div className="flex flex-wrap gap-2">
+                  <button type="button" className="btn-lime btn-sm" disabled={disabled||!verified||reviewReason.trim().length<8||payment.usd_equiv_cents>balance}
+                    onClick={()=>void act('rc055_decide',{p_payment:payment.id,p_decision:'CONFIRMAR',p_reason:reviewReason.trim(),p_verified:true},'Pago conciliado y acreditado.').then(saved=>{if(saved)setPendingConfirm('');})}>Confirmar y acreditar</button>
+                  <button type="button" className="btn-ghost btn-sm text-bad" disabled={disabled||reviewReason.trim().length<8}
+                    onClick={()=>{if(window.confirm('¿Devolver el reporte sin acreditar dinero? Si existe una transferencia real, no la devuelvas desde aquí: coordina el reintegro por separado.'))void act('rc055_decide',{p_payment:payment.id,p_decision:'DEVOLVER',p_reason:reviewReason.trim(),p_verified:false},'Reporte devuelto. Reserva liberada.').then(saved=>{if(saved)setPendingConfirm('');});}}>Devolver reporte</button>
+                  <button type="button" className="btn-ghost btn-sm" disabled={busy} onClick={()=>setPendingConfirm('')}>Volver</button>
+                  </div>
+                </div>
+              </div> : <button type="button" className="btn-ghost btn-sm" disabled={disabled} onClick={() => {setPendingConfirm(payment.id);setReviewReason('');setVerified(false);}}>Conciliar comprobante</button>
             )}
           </li>;})}</ul>
         </div>
